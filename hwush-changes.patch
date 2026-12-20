@@ -1,0 +1,1000 @@
+diff --git a/README.md b/README.md
+index d5bfcc0..5ffe47d 100644
+--- a/README.md
++++ b/README.md
+@@ -2,7 +2,7 @@
+ 
+ An offline music player for Android, with a fluid animated look, a built-in turntable and an audio editor.
+ 
+-Hwush plays the music already on your phone. No account, no ads, no tracking. The only thing that ever uses the internet is the optional lyrics search.
++Hwush plays the music already on your phone. No account, no ads, no tracking. Internet is only used by features you can switch off or never set up: lyrics search, scrobbling, lyric translation, Discord and Jam.
+ 
+ ## Player
+ 
+@@ -17,6 +17,8 @@ Hwush plays the music already on your phone. No account, no ads, no tracking. Th
+ - Notification and lock screen controls, widgets, a quick settings tile, Android Auto browsing, car mode and an alarm clock
+ - Listening stats, Wrapped, achievements and goals
+ - Tag editing, file renaming and ringtone cutting
++- Beat haptics: the phone vibrates to the beat of the song, with strength, mode and timing settings
++- Lyrics in the notification, a loudness ceiling, home screen shortcuts, a themed icon and optional control from Tasker and similar apps
+ - A **What's new** page with every update
+ 
+ ## Fluid background
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index bb605cc..e7cd803 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -12,8 +12,8 @@ android {
+         applicationId = "com.hwush.player.discord"
+         minSdk = 26
+         targetSdk = 34
+-        versionCode = 42
+-        versionName = "3.8.1"
++        versionCode = 43
++        versionName = "3.9.0"
+     }
+ 
+     // A fixed key, so each new Hwush build installs over the previous one without uninstalling.
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 4740d49..fc09715 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -13,6 +13,7 @@
+     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
++    <uses-permission android:name="android.permission.VIBRATE" />
+ 
+     <application
+         android:name=".HwushApp"
+@@ -63,6 +64,18 @@
+             android:name=".player.NotifActionReceiver"
+             android:exported="false" />
+ 
++        <receiver
++            android:name=".player.RemoteControlReceiver"
++            android:exported="true">
++            <intent-filter>
++                <action android:name="com.hwush.player.action.PLAY" />
++                <action android:name="com.hwush.player.action.PAUSE" />
++                <action android:name="com.hwush.player.action.TOGGLE" />
++                <action android:name="com.hwush.player.action.NEXT" />
++                <action android:name="com.hwush.player.action.PREVIOUS" />
++            </intent-filter>
++        </receiver>
++
+         <receiver
+             android:name=".player.AlarmReceiver"
+             android:exported="false">
+diff --git a/app/src/main/java/com/hwush/player/HwushApp.kt b/app/src/main/java/com/hwush/player/HwushApp.kt
+index d751722..26c3e45 100644
+--- a/app/src/main/java/com/hwush/player/HwushApp.kt
++++ b/app/src/main/java/com/hwush/player/HwushApp.kt
+@@ -25,6 +25,7 @@ class HwushApp : Application() {
+     lateinit var lyrics: LyricsFinder
+     lateinit var player: PlayerHolder
+     lateinit var visualizer: VisualizerTap
++    lateinit var haptics: com.hwush.player.player.HapticEngine
+     lateinit var analysis: com.hwush.player.data.Analysis
+     lateinit var jam: com.hwush.player.jam.JamManager
+ 
+@@ -50,12 +51,15 @@ class HwushApp : Application() {
+         history = History(this)
+         player = PlayerHolder(this, store, library, art, history)
+         visualizer = VisualizerTap(this)
++        haptics = com.hwush.player.player.HapticEngine(this, store, player)
+         analysis = com.hwush.player.data.Analysis(this)
+         player.onAudioSession = { visualizer.attach(it) }
+         player.tempoLookup = { path -> analysis.tempo.value[path]?.bpm }
+         visualizer.configure(store.data.value.visualizer)
+         visualizer.attach(player.player.audioSessionId)
++        haptics.refresh()
+         com.hwush.player.data.AutoBackup.runIfDue(this, store, history)
++        com.hwush.player.ui.Shortcuts.publish(this)
+         com.hwush.player.data.AutoLyrics.watch(this)
+         com.hwush.player.discord.DiscordWatcher(this).start()
+         jam = com.hwush.player.jam.JamManager(this)
+diff --git a/app/src/main/java/com/hwush/player/MainActivity.kt b/app/src/main/java/com/hwush/player/MainActivity.kt
+index ec52af8..989239e 100644
+--- a/app/src/main/java/com/hwush/player/MainActivity.kt
++++ b/app/src/main/java/com/hwush/player/MainActivity.kt
+@@ -49,6 +49,7 @@ class MainActivity : ComponentActivity() {
+             (application as HwushApp).addToPlaylistRequest.intValue++
+             intent.action = null
+         }
++        if (com.hwush.player.ui.Shortcuts.handle(application as HwushApp, intent?.action)) intent?.action = null
+     }
+ 
+     override fun onStart() {
+diff --git a/app/src/main/java/com/hwush/player/data/HapticMap.kt b/app/src/main/java/com/hwush/player/data/HapticMap.kt
+new file mode 100644
+index 0000000..9e2a6e0
+--- /dev/null
++++ b/app/src/main/java/com/hwush/player/data/HapticMap.kt
+@@ -0,0 +1,252 @@
++package com.hwush.player.data
++
++import android.content.Context
++import android.media.MediaCodec
++import android.media.MediaExtractor
++import android.media.MediaFormat
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
++import java.io.DataInputStream
++import java.io.DataOutputStream
++import java.io.File
++import java.nio.ByteOrder
++import java.util.concurrent.ConcurrentHashMap
++import kotlin.math.PI
++import kotlin.math.exp
++import kotlin.math.max
++import kotlin.math.min
++
++/**
++ * The hits of one song, for the beat haptics. [times] are in milliseconds, [strength] is 0 to 1 and [kind] is 0 for a
++ * low hit (kick, bass) or 1 for a high one (snare, hi-hat, clap).
++ */
++class HapticBeats(val times: LongArray, val strength: FloatArray, val kind: ByteArray) {
++    val size: Int get() = times.size
++}
++
++/**
++ * Finds the hits in a song on the phone, with no internet. The song is decoded once and split into a low band and a
++ * high band; each band is searched for sudden rises in loudness. The result is saved so a song is only analysed once.
++ */
++object HapticMap {
++    private const val HOP_MS = 10
++    private const val MAX_MS = 12L * 60_000L
++    private const val VERSION = 1
++    private val mem = ConcurrentHashMap<String, HapticBeats>()
++
++    suspend fun get(ctx: Context, t: Track): HapticBeats? = withContext(Dispatchers.IO) {
++        mem[t.path]?.let { return@withContext it }
++        if (t.durationMs <= 0L || t.durationMs > MAX_MS) return@withContext null
++        val file = File(File(ctx.filesDir, "haptics").also { it.mkdirs() }, "${t.path.hashCode()}_${t.size}_${t.durationMs}.hb")
++        val cached = readFile(file)
++        if (cached != null) return@withContext remember(t.path, cached)
++        val bands = decode(ctx, t) ?: return@withContext null
++        val beats = detect(bands.first, bands.second)
++        writeFile(file, beats)
++        remember(t.path, beats)
++    }
++
++    private fun remember(path: String, b: HapticBeats): HapticBeats {
++        if (mem.size > 8) mem.clear()
++        mem[path] = b
++        return b
++    }
++
++    private fun readFile(f: File): HapticBeats? {
++        if (!f.exists()) return null
++        return try {
++            DataInputStream(f.inputStream().buffered()).use { s ->
++                if (s.readInt() != VERSION) return null
++                val n = s.readInt()
++                if (n < 0 || n > 200_000) return null
++                val times = LongArray(n)
++                val str = FloatArray(n)
++                val kind = ByteArray(n)
++                for (i in 0 until n) {
++                    times[i] = s.readInt().toLong()
++                    str[i] = s.readUnsignedByte() / 255f
++                    kind[i] = s.readByte()
++                }
++                HapticBeats(times, str, kind)
++            }
++        } catch (_: Exception) {
++            null
++        }
++    }
++
++    private fun writeFile(f: File, b: HapticBeats) {
++        try {
++            DataOutputStream(f.outputStream().buffered()).use { s ->
++                s.writeInt(VERSION)
++                s.writeInt(b.size)
++                for (i in 0 until b.size) {
++                    s.writeInt(b.times[i].toInt())
++                    s.writeByte((b.strength[i] * 255f).toInt().coerceIn(0, 255))
++                    s.writeByte(b.kind[i].toInt())
++                }
++            }
++        } catch (_: Exception) {
++        }
++    }
++
++    /** Turns the loudness of one band into its list of hits: time in ms and how strong the rise was. */
++    private fun onsets(env: FloatArray, minGapMs: Int, sensitivity: Float): List<Pair<Long, Float>> {
++        val n = env.size
++        if (n < 8) return emptyList()
++        val flux = FloatArray(n)
++        for (i in 1 until n) flux[i] = max(0f, env[i] - env[i - 1])
++        val sm = FloatArray(n)
++        for (i in 1 until n - 1) sm[i] = (flux[i - 1] + 2f * flux[i] + flux[i + 1]) / 4f
++        val win = 500 / HOP_MS
++        var sum = 0f
++        var lo = 0
++        var hi = 0
++        val raw = ArrayList<Pair<Int, Float>>()
++        var lastIdx = -1_000_000
++        val gap = minGapMs / HOP_MS
++        for (i in 0 until n) {
++            while (hi < n && hi <= i + win) { sum += sm[hi]; hi++ }
++            while (lo < i - win) { sum -= sm[lo]; lo++ }
++            val avg = sum / max(1, hi - lo)
++            val v = sm[i]
++            val peak = i > 0 && i < n - 1 && v >= sm[i - 1] && v > sm[i + 1]
++            if (!peak || v <= avg * sensitivity + 0.002f) continue
++            if (i - lastIdx < gap) continue
++            raw.add(i to v)
++            lastIdx = i
++        }
++        if (raw.isEmpty()) return emptyList()
++        // Strength is relative to the loud hits of the song, so a quiet song still feels as clear as a loud one.
++        val sorted = raw.map { it.second }.sorted()
++        val ref = max(0.0001f, sorted[min(sorted.size - 1, (sorted.size * 0.9f).toInt())])
++        return raw.map { (i, v) -> (i.toLong() * HOP_MS) to (v / ref).coerceIn(0.2f, 1f) }
++    }
++
++    private fun detect(low: FloatArray, high: FloatArray): HapticBeats {
++        val lows = onsets(low, 130, 1.7f)
++        val highs = onsets(high, 90, 1.9f)
++        val all = ArrayList<Triple<Long, Float, Int>>(lows.size + highs.size)
++        for ((t, s) in lows) all.add(Triple(t, s, 0))
++        // A high hit right on top of a kick is part of the same hit, so only the kick is kept.
++        for ((t, s) in highs) {
++            if (lows.none { kotlin.math.abs(it.first - t) < 45L }) all.add(Triple(t, s, 1))
++        }
++        all.sortBy { it.first }
++        val times = LongArray(all.size) { all[it].first }
++        val str = FloatArray(all.size) { all[it].second }
++        val kind = ByteArray(all.size) { all[it].third.toByte() }
++        return HapticBeats(times, str, kind)
++    }
++
++    /** The loudness of the low band (under about 150 Hz) and the high band (over about 2.5 kHz), every [HOP_MS] ms. */
++    private fun decode(ctx: Context, t: Track): Pair<FloatArray, FloatArray>? {
++        val ex = MediaExtractor()
++        var codec: MediaCodec? = null
++        try {
++            ex.setDataSource(ctx, t.uri, null)
++            var idx = -1
++            var fmt: MediaFormat? = null
++            for (i in 0 until ex.trackCount) {
++                val f = ex.getTrackFormat(i)
++                if ((f.getString(MediaFormat.KEY_MIME) ?: "").startsWith("audio/")) {
++                    idx = i
++                    fmt = f
++                    break
++                }
++            }
++            if (idx < 0 || fmt == null) return null
++            ex.selectTrack(idx)
++            val mime = fmt.getString(MediaFormat.KEY_MIME) ?: return null
++            var rate = if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 44100
++            var channels = if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2
++            codec = MediaCodec.createDecoderByType(mime)
++            codec.configure(fmt, null, null, 0)
++            codec.start()
++            val buckets = (t.durationMs / HOP_MS).toInt() + 100
++            val lowE = FloatArray(buckets)
++            val highE = FloatArray(buckets)
++            val cnt = IntArray(buckets)
++            val info = MediaCodec.BufferInfo()
++            var inputDone = false
++            var outputDone = false
++            // One pole filters: lp1 keeps what is under about 150 Hz, lp2 what is under about 2.5 kHz.
++            var lp1 = 0f
++            var lp2 = 0f
++            var a1 = 1f - exp(-2.0 * PI * 150.0 / max(1, rate)).toFloat()
++            var a2 = 1f - exp(-2.0 * PI * 2500.0 / max(1, rate)).toFloat()
++            val deadline = System.nanoTime() + 90_000_000_000L
++            while (!outputDone && System.nanoTime() < deadline) {
++                if (!inputDone) {
++                    val i = codec.dequeueInputBuffer(5_000L)
++                    if (i >= 0) {
++                        val buf = codec.getInputBuffer(i)
++                        val n = if (buf != null) ex.readSampleData(buf, 0) else -1
++                        if (n < 0) {
++                            codec.queueInputBuffer(i, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
++                            inputDone = true
++                        } else {
++                            codec.queueInputBuffer(i, 0, n, ex.sampleTime, 0)
++                            ex.advance()
++                        }
++                    }
++                }
++                val o = codec.dequeueOutputBuffer(info, 5_000L)
++                if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
++                    val of = codec.outputFormat
++                    if (of.containsKey(MediaFormat.KEY_SAMPLE_RATE)) rate = of.getInteger(MediaFormat.KEY_SAMPLE_RATE)
++                    if (of.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) channels = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
++                    a1 = 1f - exp(-2.0 * PI * 150.0 / max(1, rate)).toFloat()
++                    a2 = 1f - exp(-2.0 * PI * 2500.0 / max(1, rate)).toFloat()
++                } else if (o >= 0) {
++                    val out = codec.getOutputBuffer(o)
++                    if (out != null && info.size > 0) {
++                        val sb = out.order(ByteOrder.nativeOrder()).asShortBuffer()
++                        val ch = max(1, channels)
++                        val frames = (sb.limit() - sb.position()) / ch
++                        val startPos = sb.position()
++                        var f = 0
++                        while (f < frames) {
++                            var x = 0f
++                            for (c in 0 until ch) x += sb.get(startPos + f * ch + c) / 32768f
++                            x /= ch
++                            lp1 += a1 * (x - lp1)
++                            lp2 += a2 * (x - lp2)
++                            val hp = x - lp2
++                            val tUs = info.presentationTimeUs + f * 1_000_000L / max(1, rate)
++                            val b = (tUs / (HOP_MS * 1000L)).toInt()
++                            if (b in 0 until buckets) {
++                                lowE[b] += lp1 * lp1
++                                highE[b] += hp * hp
++                                cnt[b]++
++                            }
++                            f++
++                        }
++                    }
++                    codec.releaseOutputBuffer(o, false)
++                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
++                }
++            }
++            var topL = 0f
++            var topH = 0f
++            for (i in 0 until buckets) {
++                val c = max(1, cnt[i])
++                lowE[i] = kotlin.math.sqrt(lowE[i] / c)
++                highE[i] = kotlin.math.sqrt(highE[i] / c)
++                if (lowE[i] > topL) topL = lowE[i]
++                if (highE[i] > topH) topH = highE[i]
++            }
++            if (topL <= 0.0001f && topH <= 0.0001f) return null
++            for (i in 0 until buckets) {
++                lowE[i] = if (topL > 0f) lowE[i] / topL else 0f
++                highE[i] = if (topH > 0f) highE[i] / topH else 0f
++            }
++            return lowE to highE
++        } catch (_: Exception) {
++            return null
++        } finally {
++            try { codec?.stop() } catch (_: Exception) {}
++            try { codec?.release() } catch (_: Exception) {}
++            try { ex.release() } catch (_: Exception) {}
++        }
++    }
++}
+diff --git a/app/src/main/java/com/hwush/player/data/Store.kt b/app/src/main/java/com/hwush/player/data/Store.kt
+index 3b1e7ca..c6e5250 100644
+--- a/app/src/main/java/com/hwush/player/data/Store.kt
++++ b/app/src/main/java/com/hwush/player/data/Store.kt
+@@ -101,6 +101,13 @@ data class StoreData(
+     val sleepFadeSeconds: Int = 8,
+     val shakeExtend: Boolean = true,
+     val knockSkip: Boolean = false,
++    val hapticOn: Boolean = false,
++    val hapticMode: Int = 1, // 0 low hits only, 1 balanced, 2 every hit
++    val hapticStrength: Float = 0.8f,
++    val hapticOffsetMs: Int = 0,
++    val volumeCap: Float = 1f,
++    val remoteControl: Boolean = false,
++    val notifLyrics: Boolean = true,
+     val discordOn: Boolean = false,
+     val discordShowAlbum: Boolean = true,
+     val jamUrl: String = "",
+@@ -345,6 +352,13 @@ object StoreJson {
+         o.put("sleepFadeSeconds", d.sleepFadeSeconds)
+         o.put("shakeExtend", d.shakeExtend)
+         o.put("knockSkip", d.knockSkip)
++        o.put("hapticOn", d.hapticOn)
++        o.put("hapticMode", d.hapticMode)
++        o.put("hapticStrength", d.hapticStrength.toDouble())
++        o.put("hapticOffsetMs", d.hapticOffsetMs)
++        o.put("volumeCap", d.volumeCap.toDouble())
++        o.put("remoteControl", d.remoteControl)
++        o.put("notifLyrics", d.notifLyrics)
+         o.put("discordOn", d.discordOn)
+         o.put("discordShowAlbum", d.discordShowAlbum)
+         o.put("jamUrl", d.jamUrl)
+@@ -599,6 +613,13 @@ object StoreJson {
+             sleepFadeSeconds = o.optInt("sleepFadeSeconds", b.sleepFadeSeconds),
+             shakeExtend = o.optBoolean("shakeExtend", b.shakeExtend),
+             knockSkip = o.optBoolean("knockSkip", b.knockSkip),
++            hapticOn = o.optBoolean("hapticOn", b.hapticOn),
++            hapticMode = o.optInt("hapticMode", b.hapticMode),
++            hapticStrength = o.optDouble("hapticStrength", b.hapticStrength.toDouble()).toFloat(),
++            hapticOffsetMs = o.optInt("hapticOffsetMs", b.hapticOffsetMs),
++            volumeCap = o.optDouble("volumeCap", b.volumeCap.toDouble()).toFloat(),
++            remoteControl = o.optBoolean("remoteControl", b.remoteControl),
++            notifLyrics = o.optBoolean("notifLyrics", b.notifLyrics),
+             discordOn = o.optBoolean("discordOn", b.discordOn),
+             discordShowAlbum = o.optBoolean("discordShowAlbum", b.discordShowAlbum),
+             jamUrl = o.optString("jamUrl", ""),
+diff --git a/app/src/main/java/com/hwush/player/player/HapticEngine.kt b/app/src/main/java/com/hwush/player/player/HapticEngine.kt
+new file mode 100644
+index 0000000..480e3ab
+--- /dev/null
++++ b/app/src/main/java/com/hwush/player/player/HapticEngine.kt
+@@ -0,0 +1,219 @@
++package com.hwush.player.player
++
++import android.content.Context
++import android.media.AudioAttributes
++import android.os.Build
++import android.os.Handler
++import android.os.Looper
++import android.os.VibrationAttributes
++import android.os.VibrationEffect
++import android.os.Vibrator
++import android.os.VibratorManager
++import androidx.media3.common.Player
++import com.hwush.player.data.HapticBeats
++import com.hwush.player.data.HapticMap
++import com.hwush.player.data.Store
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.launch
++
++/**
++ * Makes the phone vibrate to the beat of the song that is playing. The hits of each song are found once by
++ * [HapticMap]; this class then follows the playback position and fires a thud for a low hit and a tick for a high one.
++ * Nothing runs while the feature is off or the music is paused.
++ */
++class HapticEngine(
++    private val ctx: Context,
++    private val store: Store,
++    private val holder: PlayerHolder,
++) {
++    private val handler = Handler(Looper.getMainLooper())
++    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
++    private val vib: Vibrator? = try {
++        if (Build.VERSION.SDK_INT >= 31) {
++            (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
++        } else {
++            ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
++        }
++    } catch (_: Exception) {
++        null
++    }
++    private val hasAmplitude = try { vib?.hasAmplitudeControl() == true } catch (_: Exception) { false }
++    private val primitives: Boolean = try {
++        Build.VERSION.SDK_INT >= 30 && vib != null &&
++            vib.areAllPrimitivesSupported(
++                VibrationEffect.Composition.PRIMITIVE_CLICK,
++                VibrationEffect.Composition.PRIMITIVE_TICK,
++            )
++    } catch (_: Exception) {
++        false
++    }
++    private val thud: Boolean = try {
++        Build.VERSION.SDK_INT >= 31 && vib != null && vib.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_THUD)
++    } catch (_: Exception) {
++        false
++    }
++
++    private var beats: HapticBeats? = null
++    private var mapPath: String? = null
++    private var idx = 0
++    private var lastPos = -1L
++    private var running = false
++
++    /** True when this phone has a vibration motor at all. */
++    val available: Boolean get() = try { vib?.hasVibrator() == true } catch (_: Exception) { false }
++
++    private val listener = object : Player.Listener {
++        override fun onIsPlayingChanged(isPlaying: Boolean) = refresh()
++        override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
++            mapPath = null
++            beats = null
++            refresh()
++        }
++        override fun onPositionDiscontinuity(
++            oldPosition: Player.PositionInfo,
++            newPosition: Player.PositionInfo,
++            reason: Int,
++        ) {
++            lastPos = -1L
++        }
++    }
++
++    init {
++        holder.player.addListener(listener)
++    }
++
++    /** Call when the setting is switched or changed, and it starts or stops by itself. */
++    fun refresh() {
++        handler.removeCallbacks(loop)
++        running = false
++        val d = store.data.value
++        if (!d.hapticOn || !available || !holder.player.isPlaying) {
++            try { vib?.cancel() } catch (_: Exception) {}
++            return
++        }
++        ensureMap()
++        running = true
++        handler.post(loop)
++    }
++
++    private fun ensureMap() {
++        val t = holder.currentTrack() ?: return
++        if (t.path == mapPath) return
++        mapPath = t.path
++        beats = null
++        lastPos = -1L
++        scope.launch {
++            val b = HapticMap.get(ctx, t)
++            handler.post {
++                if (mapPath == t.path) {
++                    beats = b
++                    lastPos = -1L
++                    refresh()
++                }
++            }
++        }
++    }
++
++    /** How long the sound takes to come out of what it is playing on, so the buzz lands with the beat. */
++    private fun outputDelayMs(): Long {
++        val k = holder.output.value.key
++        return when {
++            k.startsWith("bt:") -> 170L
++            k == "wired" || k == "usb" -> 25L
++            else -> 55L
++        }
++    }
++
++    private val loop = object : Runnable {
++        override fun run() {
++            if (!running) return
++            val d = store.data.value
++            if (!d.hapticOn || !holder.player.isPlaying) {
++                refresh()
++                return
++            }
++            ensureMap()
++            val b = beats
++            if (b == null || b.size == 0) {
++                handler.postDelayed(this, 250L)
++                return
++            }
++            val offset = d.hapticOffsetMs + outputDelayMs()
++            val pos = holder.position()
++            if (lastPos < 0L || pos < lastPos - 120L || pos > lastPos + 500L) {
++                // Starting, or the song was moved: find the next hit from here.
++                idx = firstAtOrAfter(b, pos - offset - 30L)
++            }
++            lastPos = pos
++            while (idx < b.size && b.times[idx] + offset <= pos) {
++                // A hit that is already long gone (a slow tick) is skipped rather than buzzed late.
++                if (pos - (b.times[idx] + offset) < 70L) fire(b.kind[idx].toInt(), b.strength[idx], d.hapticMode, d.hapticStrength)
++                idx++
++            }
++            val wait = if (idx < b.size) (b.times[idx] + offset - pos) else 100L
++            handler.postDelayed(this, wait.coerceIn(2L, 25L))
++        }
++    }
++
++    private fun firstAtOrAfter(b: HapticBeats, t: Long): Int {
++        var lo = 0
++        var hi = b.size
++        while (lo < hi) {
++            val mid = (lo + hi) ushr 1
++            if (b.times[mid] < t) lo = mid + 1 else hi = mid
++        }
++        return lo
++    }
++
++    /** One buzz. [kind] 0 is a low hit, 1 a high one. [mode] 0 low hits only, 1 balanced, 2 every hit. */
++    private fun fire(kind: Int, strength: Float, mode: Int, user: Float) {
++        if (mode == 0 && kind != 0) return
++        if (mode == 1 && kind != 0 && strength < 0.55f) return
++        val s = (strength * user).coerceIn(0f, 1f)
++        if (s < 0.05f) return
++        val v = vib ?: return
++        try {
++            val effect: VibrationEffect? = when {
++                primitives -> {
++                    val c = VibrationEffect.startComposition()
++                    if (kind == 0) {
++                        c.addPrimitive(
++                            if (thud) VibrationEffect.Composition.PRIMITIVE_THUD else VibrationEffect.Composition.PRIMITIVE_CLICK,
++                            s.coerceIn(0.2f, 1f),
++                        )
++                    } else {
++                        c.addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, (s * 0.9f).coerceIn(0.15f, 1f))
++                    }
++                    c.compose()
++                }
++                hasAmplitude -> VibrationEffect.createOneShot(if (kind == 0) 30L else 14L, (35 + 220 * s).toInt().coerceIn(1, 255))
++                s >= 0.4f -> VibrationEffect.createOneShot(if (kind == 0) 30L else 14L, VibrationEffect.DEFAULT_AMPLITUDE)
++                else -> null
++            }
++            if (effect != null) play(v, effect)
++        } catch (_: Exception) {
++        }
++    }
++
++    private fun play(v: Vibrator, effect: VibrationEffect) {
++        if (Build.VERSION.SDK_INT >= 33) {
++            v.vibrate(effect, VibrationAttributes.createForUsage(VibrationAttributes.USAGE_MEDIA))
++        } else {
++            v.vibrate(effect, AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
++        }
++    }
++
++    /** Plays a short pattern so the strength and mode can be felt from the settings. */
++    fun test() {
++        val d = store.data.value
++        scope.launch {
++            val pattern = listOf(0 to 1f, 1 to 0.8f, 0 to 1f, 1 to 0.7f, 1 to 0.7f, 0 to 1f)
++            for ((kind, str) in pattern) {
++                handler.post { fire(kind, str, 2, d.hapticStrength) }
++                kotlinx.coroutines.delay(if (kind == 0) 260L else 150L)
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/com/hwush/player/player/NotifLyrics.kt b/app/src/main/java/com/hwush/player/player/NotifLyrics.kt
+new file mode 100644
+index 0000000..ab6d799
+--- /dev/null
++++ b/app/src/main/java/com/hwush/player/player/NotifLyrics.kt
+@@ -0,0 +1,53 @@
++package com.hwush.player.player
++
++import com.hwush.player.HwushApp
++import com.hwush.player.data.Lyrics
++import kotlinx.coroutines.delay
++
++/** Keeps the current line of the timed lyrics in [HwushNotifications.lyricLine] and asks for a redraw when it changes. */
++object NotifLyrics {
++    suspend fun run(app: HwushApp, refresh: () -> Unit) {
++        var path: String? = null
++        var lyrics: Lyrics? = null
++        while (true) {
++            val d = app.store.data.value
++            if (!d.notifLyrics || !app.player.player.isPlaying) {
++                if (HwushNotifications.lyricLine.isNotEmpty()) {
++                    HwushNotifications.lyricLine = ""
++                    refresh()
++                }
++                delay(800L)
++                continue
++            }
++            val t = app.player.currentTrack()
++            if (t?.path != path) {
++                path = t?.path
++                lyrics = null
++                if (t != null) {
++                    lyrics = try { app.lyrics.find(t) } catch (_: Exception) { null }
++                }
++                HwushNotifications.lyricLine = ""
++            }
++            val l = lyrics
++            var shown = ""
++            if (l != null && l.synced && l.lines.isNotEmpty()) {
++                val p = app.player.position() - (d.lyricOffsets[path ?: ""] ?: 0L)
++                var active = -1
++                for (k in l.lines.indices) {
++                    if (l.lines[k].timeMs <= p + 120L) active = k else break
++                }
++                if (active >= 0) {
++                    val line = l.lines[active]
++                    val next = l.lines.getOrNull(active + 1)?.timeMs ?: (line.timeMs + 6000L)
++                    val span = minOf(next - line.timeMs, 7000L)
++                    if (line.text.isNotBlank() && p - line.timeMs < span) shown = line.text.trim()
++                }
++            }
++            if (shown != HwushNotifications.lyricLine) {
++                HwushNotifications.lyricLine = shown
++                refresh()
++            }
++            delay(500L)
++        }
++    }
++}
+diff --git a/app/src/main/java/com/hwush/player/player/Notifications.kt b/app/src/main/java/com/hwush/player/player/Notifications.kt
+index f2525ad..17b6043 100644
+--- a/app/src/main/java/com/hwush/player/player/Notifications.kt
++++ b/app/src/main/java/com/hwush/player/player/Notifications.kt
+@@ -60,6 +60,9 @@ object HwushNotifications {
+         return out
+     }
+ 
++    /** The lyric line showing right now, set by [NotifLyrics]. */
++    @Volatile var lyricLine: String = ""
++
+     fun build(app: HwushApp, playing: Boolean): Notification {
+         ensureChannel(app)
+         val exo = app.player.player
+@@ -70,11 +73,12 @@ object HwushNotifications {
+         val title = track?.title ?: "Hwush"
+         val artist = track?.artist ?: ""
+         val fav = track != null && track.path in app.store.data.value.favorites
++        val lyric = if (app.store.data.value.notifLyrics && lyricLine.isNotBlank()) lyricLine else null
+ 
+         val big = RemoteViews(app.packageName, R.layout.notification_big)
+         big.setTextViewText(R.id.n_title, title)
+         big.setTextViewText(R.id.n_artist, artist)
+-        big.setTextViewText(R.id.n_album, track?.album ?: "")
++        big.setTextViewText(R.id.n_album, lyric ?: track?.album ?: "")
+         if (bmp != null) big.setImageViewBitmap(R.id.n_art, bmp) else big.setImageViewResource(R.id.n_art, R.drawable.ic_stat_hwush)
+         big.setInt(R.id.n_bg, "setColorFilter", bg)
+         big.setImageViewResource(R.id.n_fav, if (fav) R.drawable.ic_heart_filled else R.drawable.ic_heart)
+@@ -120,7 +124,7 @@ object HwushNotifications {
+ 
+         val small = RemoteViews(app.packageName, R.layout.notification_small)
+         small.setTextViewText(R.id.s_title, title)
+-        small.setTextViewText(R.id.s_artist, artist)
++        small.setTextViewText(R.id.s_artist, lyric ?: artist)
+         if (bmp != null) small.setImageViewBitmap(R.id.s_art, bmp) else small.setImageViewResource(R.id.s_art, R.drawable.ic_stat_hwush)
+         small.setInt(R.id.s_bg, "setColorFilter", bg)
+         small.setImageViewResource(R.id.s_prev, R.drawable.ic_prev)
+diff --git a/app/src/main/java/com/hwush/player/player/PlaybackService.kt b/app/src/main/java/com/hwush/player/player/PlaybackService.kt
+index 26e512f..eb678e6 100644
+--- a/app/src/main/java/com/hwush/player/player/PlaybackService.kt
++++ b/app/src/main/java/com/hwush/player/player/PlaybackService.kt
+@@ -100,6 +100,7 @@ class PlaybackService : MediaLibraryService() {
+         scope.launch {
+             app.store.data.map { it.favorites }.distinctUntilChanged().drop(1).collect { refreshNotification() }
+         }
++        scope.launch { NotifLyrics.run(app) { refreshNotification() } }
+         app.player.player.addListener(playListener)
+         updateShake()
+         ContextCompat.registerReceiver(
+diff --git a/app/src/main/java/com/hwush/player/player/PlayerHolder.kt b/app/src/main/java/com/hwush/player/player/PlayerHolder.kt
+index 2b2bffe..cf70383 100644
+--- a/app/src/main/java/com/hwush/player/player/PlayerHolder.kt
++++ b/app/src/main/java/com/hwush/player/player/PlayerHolder.kt
+@@ -1441,7 +1441,7 @@ class PlayerHolder(
+             vol = min(vol, 0.01f + 0.99f * p * p)
+             if (p >= 1f) alarmRampMs = 0L
+         }
+-        val target = vol * rgFactor
++        val target = vol * rgFactor * d.volumeCap.coerceIn(0.2f, 1f)
+         if (abs(player.volume - target) > 0.02f) player.volume = target
+ 
+         if (player.isPlaying) {
+diff --git a/app/src/main/java/com/hwush/player/player/RemoteControlReceiver.kt b/app/src/main/java/com/hwush/player/player/RemoteControlReceiver.kt
+new file mode 100644
+index 0000000..1d35183
+--- /dev/null
++++ b/app/src/main/java/com/hwush/player/player/RemoteControlReceiver.kt
+@@ -0,0 +1,31 @@
++package com.hwush.player.player
++
++import android.content.BroadcastReceiver
++import android.content.Context
++import android.content.Intent
++import com.hwush.player.HwushApp
++
++/**
++ * Lets other apps (Tasker, MacroDroid and the like) control Hwush with a broadcast: PLAY, PAUSE, TOGGLE, NEXT and
++ * PREVIOUS under com.hwush.player.action. It only answers while "Let other apps control Hwush" is switched on.
++ */
++class RemoteControlReceiver : BroadcastReceiver() {
++    override fun onReceive(context: Context, intent: Intent) {
++        val app = context.applicationContext as? HwushApp ?: return
++        if (!app.store.data.value.remoteControl) return
++        val p = app.player
++        when (intent.action) {
++            "com.hwush.player.action.PLAY" -> {
++                p.restore()
++                if (!p.player.playWhenReady) p.togglePlay()
++            }
++            "com.hwush.player.action.PAUSE" -> if (p.player.playWhenReady) p.togglePlay()
++            "com.hwush.player.action.TOGGLE" -> {
++                p.restore()
++                p.togglePlay()
++            }
++            "com.hwush.player.action.NEXT" -> p.next()
++            "com.hwush.player.action.PREVIOUS" -> p.previous()
++        }
++    }
++}
+diff --git a/app/src/main/java/com/hwush/player/ui/Settings.kt b/app/src/main/java/com/hwush/player/ui/Settings.kt
+index 7de9bf6..b44e299 100644
+--- a/app/src/main/java/com/hwush/player/ui/Settings.kt
++++ b/app/src/main/java/com/hwush/player/ui/Settings.kt
+@@ -353,6 +353,64 @@ fun SettingsScreen(ui: UiController) {
+                 if (sd.lbToken.isNotBlank() || sd.lfmSession.isNotBlank()) "On. Tap to change or disconnect." else "Send what you listen to, after 30 seconds or half the song. Off until you connect.",
+             ) { scrobbleOpen.value = true }
+             if (scrobbleOpen.value) ScrobbleDialog(ui) { scrobbleOpen.value = false }
++            SettingTitle("Beat haptics")
++            SettingSwitch(
++                "Vibrate to the beat",
++                if (app.haptics.available) "The phone buzzes with the music: a heavy thud on kicks and bass, a light tick on snares and hi-hats. Each song is analysed once on the phone, so the first play of a song can take a few seconds to start. Works with the screen off while music plays." else "This phone has no vibration motor.",
++                sd.hapticOn,
++            ) { v ->
++                app.store.update { d -> d.copy(hapticOn = v) }
++                app.haptics.refresh()
++            }
++            if (sd.hapticOn) {
++                SettingLabel("What to feel", "Low hits only is the cleanest. Every hit is the busiest.")
++                Choices(listOf("Low hits only" to 0, "Balanced" to 1, "Every hit" to 2), sd.hapticMode) { v ->
++                    app.store.update { d -> d.copy(hapticMode = v) }
++                }
++                SettingLabel("Strength: ${(sd.hapticStrength * 100).toInt()}%")
++                androidx.compose.material3.Slider(
++                    value = sd.hapticStrength,
++                    onValueChange = { v -> app.store.update { d -> d.copy(hapticStrength = v) } },
++                    valueRange = 0.2f..1f,
++                    modifier = Modifier.padding(horizontal = 16.dp),
++                )
++                SettingLabel(
++                    "Timing: ${if (sd.hapticOffsetMs > 0) "+" else ""}${sd.hapticOffsetMs} ms",
++                    "Hwush already allows for Bluetooth delay. If the buzz comes before the beat, move this up; if it comes after, move it down.",
++                )
++                androidx.compose.material3.Slider(
++                    value = sd.hapticOffsetMs.toFloat(),
++                    onValueChange = { v -> app.store.update { d -> d.copy(hapticOffsetMs = ((v / 5f).toInt() * 5)) } },
++                    valueRange = -300f..300f,
++                    modifier = Modifier.padding(horizontal = 16.dp),
++                )
++                SettingSwitchlessRow("Feel it", "Plays a short test pattern with the settings above.") { app.haptics.test() }
++            }
++            SettingTitle("Volume and control")
++            SettingLabel(
++                "Loudness ceiling: ${(sd.volumeCap * 100).toInt()}%",
++                "Caps how loud Hwush can get, whatever the phone volume is. Good for headphones and late nights.",
++            )
++            androidx.compose.material3.Slider(
++                value = sd.volumeCap,
++                onValueChange = { v -> app.store.update { d -> d.copy(volumeCap = v) } },
++                valueRange = 0.3f..1f,
++                modifier = Modifier.padding(horizontal = 16.dp),
++            )
++            SettingSwitch(
++                "Lyrics in the notification",
++                "Shows the current line of timed lyrics in the player notification while a song plays.",
++                sd.notifLyrics,
++            ) { v -> app.store.update { d -> d.copy(notifLyrics = v) } }
++            SettingSwitchlessRow(
++                "Play on another device",
++                "Opens Android's output list: phone speaker, Bluetooth headphones and speakers, and cast devices.",
++            ) { Shortcuts.openOutputSwitcher(ctx) }
++            SettingSwitch(
++                "Let other apps control Hwush",
++                "Allows Tasker, MacroDroid and similar apps to play, pause, skip and go back with broadcasts named com.hwush.player.action.PLAY, PAUSE, TOGGLE, NEXT and PREVIOUS. Off by default.",
++                sd.remoteControl,
++            ) { v -> app.store.update { d -> d.copy(remoteControl = v) } }
+             SettingTitle("Discord")
+             if (!com.hwush.player.discord.DiscordPresence.available) {
+                 SettingLabel(
+diff --git a/app/src/main/java/com/hwush/player/ui/Shortcuts.kt b/app/src/main/java/com/hwush/player/ui/Shortcuts.kt
+new file mode 100644
+index 0000000..9c04b4d
+--- /dev/null
++++ b/app/src/main/java/com/hwush/player/ui/Shortcuts.kt
+@@ -0,0 +1,86 @@
++package com.hwush.player.ui
++
++import android.content.Context
++import android.content.Intent
++import android.os.Build
++import androidx.core.content.pm.ShortcutInfoCompat
++import androidx.core.content.pm.ShortcutManagerCompat
++import androidx.core.graphics.drawable.IconCompat
++import com.hwush.player.HwushApp
++import com.hwush.player.MainActivity
++import com.hwush.player.R
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.flow.first
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withTimeoutOrNull
++
++/** The quick actions you get by holding the Hwush icon on the home screen, and what they do. */
++object Shortcuts {
++    const val ACTION_SHUFFLE = "com.hwush.player.SHORTCUT_SHUFFLE"
++    const val ACTION_CONTINUE = "com.hwush.player.SHORTCUT_CONTINUE"
++    const val ACTION_FAVORITES = "com.hwush.player.SHORTCUT_FAVORITES"
++
++    fun publish(ctx: Context) {
++        try {
++            fun make(id: String, label: String, action: String, icon: Int): ShortcutInfoCompat =
++                ShortcutInfoCompat.Builder(ctx, id)
++                    .setShortLabel(label)
++                    .setLongLabel(label)
++                    .setIcon(IconCompat.createWithResource(ctx, icon))
++                    .setIntent(Intent(ctx, MainActivity::class.java).setAction(action))
++                    .build()
++            ShortcutManagerCompat.setDynamicShortcuts(
++                ctx,
++                listOf(
++                    make("shuffle_all", "Shuffle all", ACTION_SHUFFLE, R.drawable.ic_play),
++                    make("continue", "Continue", ACTION_CONTINUE, R.drawable.ic_forward),
++                    make("favorites", "Favorites", ACTION_FAVORITES, R.drawable.ic_heart_filled),
++                ),
++            )
++        } catch (_: Exception) {
++        }
++    }
++
++    /** Returns true when the action was one of ours, so the caller can clear it. */
++    fun handle(app: HwushApp, action: String?): Boolean {
++        if (action != ACTION_SHUFFLE && action != ACTION_CONTINUE && action != ACTION_FAVORITES) return false
++        CoroutineScope(Dispatchers.Main).launch {
++            // On a cold start the library may still be loading.
++            withTimeoutOrNull(15_000L) { app.library.loaded.first { it } }
++            val all = app.library.tracks.value
++            val p = app.player
++            when (action) {
++                ACTION_SHUFFLE -> p.playShuffled(all)
++                ACTION_FAVORITES -> {
++                    val favs = all.filter { it.path in app.store.data.value.favorites }
++                    if (favs.isEmpty()) p.playShuffled(all) else p.playShuffled(favs)
++                }
++                else -> {
++                    p.restore()
++                    if (p.player.mediaItemCount > 0) {
++                        if (!p.player.playWhenReady) p.togglePlay()
++                    } else {
++                        p.playShuffled(all)
++                    }
++                }
++            }
++        }
++        return true
++    }
++
++    /** Opens Android's own list of places the sound can go (speakers, Bluetooth, cast devices). */
++    fun openOutputSwitcher(ctx: Context) {
++        try {
++            if (Build.VERSION.SDK_INT >= 34) {
++                android.media.MediaRouter2.getInstance(ctx).showSystemOutputSwitcher()
++                return
++            }
++        } catch (_: Exception) {
++        }
++        try {
++            ctx.startActivity(Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
++        } catch (_: Exception) {
++        }
++    }
++}
+diff --git a/app/src/main/java/com/hwush/player/ui/WhatsNew.kt b/app/src/main/java/com/hwush/player/ui/WhatsNew.kt
+index 271bf8c..f6d32b0 100644
+--- a/app/src/main/java/com/hwush/player/ui/WhatsNew.kt
++++ b/app/src/main/java/com/hwush/player/ui/WhatsNew.kt
+@@ -32,6 +32,19 @@ data class Release(val version: String, val title: String, val items: List<String>)
+ 
+ object Changelog {
+     val releases = listOf(
++        Release(
++            "3.9.0",
++            "Beat haptics and quick controls",
++            listOf(
++                "Beat haptics: the phone buzzes to the music, a heavy thud on kicks and bass and a light tick on snares and hi-hats. Each song is analysed once on the phone with no internet. Settings has strength, mode (low hits, balanced, every hit), a timing slider and a test button. Bluetooth delay is allowed for automatically",
++                "Lyrics in the notification: the current timed lyric line shows in the player notification",
++                "Loudness ceiling: cap how loud Hwush can get, whatever the phone volume is",
++                "Home screen shortcuts: hold the Hwush icon for Shuffle all, Continue and Favorites",
++                "Themed icon: the Hwush icon now follows the Android 13 themed icons setting",
++                "Play on another device: opens Android's output list for speakers, Bluetooth and cast devices",
++                "Let other apps control Hwush: Tasker and similar apps can play, pause and skip with broadcasts (off by default)",
++            ),
++        ),
+         Release("3.8.1", "Build fix", listOf("Fixes the build error in the Automix hand-over code")),
+         Release(
+             "3.8.0",
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml b/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+index 7075d19..fda8ee8 100644
+--- a/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+@@ -2,4 +2,5 @@
+ <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+     <background android:drawable="@color/hwush_icon_bg" />
+     <foreground android:drawable="@drawable/ic_launcher_foreground" />
++    <monochrome android:drawable="@drawable/ic_launcher_foreground" />
+ </adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml b/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
+index 7075d19..fda8ee8 100644
+--- a/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
+@@ -2,4 +2,5 @@
+ <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+     <background android:drawable="@color/hwush_icon_bg" />
+     <foreground android:drawable="@drawable/ic_launcher_foreground" />
++    <monochrome android:drawable="@drawable/ic_launcher_foreground" />
+ </adaptive-icon>

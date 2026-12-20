@@ -18,6 +18,19 @@ jobs:
       - name: Unpack project
         run: unzip -q hwush.zip -d project
 
+      # Changes made after the zip was uploaded live in hwush-changes.patch and are applied here.
+      # If the zip already has them (a newer upload), the step skips itself.
+      - name: Apply changes
+        working-directory: project
+        run: |
+          if [ -f ../hwush-changes.patch ]; then
+            if patch -p1 -R --dry-run -s < ../hwush-changes.patch > /dev/null 2>&1; then
+              echo "Changes are already in the zip, skipping"
+            else
+              patch -p1 --no-backup-if-mismatch < ../hwush-changes.patch
+            fi
+          fi
+
       # Discord's SDK is too big for the web uploader, so it lives in a release tagged "sdk".
       # If that release is missing, the build still works, just without Discord.
       - name: Fetch Discord SDK
