@@ -1,0 +1,799 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index e7cd803..fd192fa 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -14,4 +14,4 @@ android {
+         targetSdk = 34
+-        versionCode = 43
+-        versionName = "3.9.0"
++        versionCode = 44
++        versionName = "3.10.0"
+     }
+diff --git a/app/src/main/java/com/hwush/player/data/Store.kt b/app/src/main/java/com/hwush/player/data/Store.kt
+index c6e5250..edc72c8 100644
+--- a/app/src/main/java/com/hwush/player/data/Store.kt
++++ b/app/src/main/java/com/hwush/player/data/Store.kt
+@@ -107,2 +107,5 @@ data class StoreData(
+     val hapticOffsetMs: Int = 0,
++    val hapticPulseMs: Int = 0, // 0 = automatic
++    val beatPulse: Int = 0, // 0 off, 1 art glow, 2 edge glow, 3 both
++    val playerSide: Int = 1, // tablet player: 0 cover on the left, 1 cover on the right
+     val volumeCap: Float = 1f,
+@@ -358,2 +361,5 @@ object StoreJson {
+         o.put("hapticOffsetMs", d.hapticOffsetMs)
++        o.put("hapticPulseMs", d.hapticPulseMs)
++        o.put("beatPulse", d.beatPulse)
++        o.put("playerSide", d.playerSide)
+         o.put("volumeCap", d.volumeCap.toDouble())
+@@ -619,2 +625,5 @@ object StoreJson {
+             hapticOffsetMs = o.optInt("hapticOffsetMs", b.hapticOffsetMs),
++            hapticPulseMs = o.optInt("hapticPulseMs", b.hapticPulseMs),
++            beatPulse = o.optInt("beatPulse", b.beatPulse),
++            playerSide = o.optInt("playerSide", b.playerSide),
+             volumeCap = o.optDouble("volumeCap", b.volumeCap.toDouble()).toFloat(),
+diff --git a/app/src/main/java/com/hwush/player/player/HapticEngine.kt b/app/src/main/java/com/hwush/player/player/HapticEngine.kt
+index 480e3ab..fe22ea3 100644
+--- a/app/src/main/java/com/hwush/player/player/HapticEngine.kt
++++ b/app/src/main/java/com/hwush/player/player/HapticEngine.kt
+@@ -63,2 +63,21 @@ class HapticEngine(
+ 
++    /** Counts up on every beat so the screen can pulse; [beatStrength] is how hard that beat was (0 to 1). */
++    val beatTick = kotlinx.coroutines.flow.MutableStateFlow(0)
++    @Volatile var beatStrength: Float = 0f
++    @Volatile var lastError: String = ""
++    @Volatile var lastPath: String = "none yet"
++
++    /** One plain line for the settings screen: what this device can do and what the beat map is doing. */
++    fun status(): String {
++        val map = when {
++            beats == null && mapPath == null -> "no song analysed yet"
++            beats == null -> "analysing the song"
++            (beats?.size ?: 0) == 0 -> "no beats found in this song"
++            else -> "${beats?.size} beats found"
++        }
++        return "Android ${Build.VERSION.SDK_INT}, motor ${if (available) "yes" else "no"}, " +
++            "amplitude ${if (hasAmplitude) "yes" else "no"}, primitives ${if (primitives) "yes" else "no"}. " +
++            "Beat map: $map. Last buzz route: $lastPath." + if (lastError.isNotEmpty()) " Last error: $lastError" else ""
++    }
++
+     /** True when this phone has a vibration motor at all. */
+@@ -91,3 +110,4 @@ class HapticEngine(
+         val d = store.data.value
+-        if (!d.hapticOn || !available || !holder.player.isPlaying) {
++        val wantsPulse = d.beatPulse != 0
++        if (!(d.hapticOn && available || wantsPulse) || !holder.player.isPlaying) {
+             try { vib?.cancel() } catch (_: Exception) {}
+@@ -132,3 +152,3 @@ class HapticEngine(
+             val d = store.data.value
+-            if (!d.hapticOn || !holder.player.isPlaying) {
++            if (!(d.hapticOn && available || d.beatPulse != 0) || !holder.player.isPlaying) {
+                 refresh()
+@@ -170,5 +190,11 @@ class HapticEngine(
+     /** One buzz. [kind] 0 is a low hit, 1 a high one. [mode] 0 low hits only, 1 balanced, 2 every hit. */
+-    private fun fire(kind: Int, strength: Float, mode: Int, user: Float) {
++    private fun fire(kind: Int, strength: Float, mode: Int, user: Float, force: Boolean = false) {
+         if (mode == 0 && kind != 0) return
+         if (mode == 1 && kind != 0 && strength < 0.55f) return
++        val d = store.data.value
++        if (d.beatPulse != 0 || force) {
++            beatStrength = (strength * (if (kind == 0) 1f else 0.6f)).coerceIn(0f, 1f)
++            beatTick.value = beatTick.value + 1
++        }
++        if (!force && !d.hapticOn) return
+         val s = (strength * user).coerceIn(0f, 1f)
+@@ -176,2 +202,5 @@ class HapticEngine(
+         val v = vib ?: return
++        val base = if (kind == 0) 30L else 14L
++        // Motors without amplitude control (many tablets) need longer pulses to be felt at all.
++        val len = if (d.hapticPulseMs > 0) d.hapticPulseMs.toLong() else if (hasAmplitude) base else base + 20L
+         try {
+@@ -190,8 +219,9 @@ class HapticEngine(
+                 }
+-                hasAmplitude -> VibrationEffect.createOneShot(if (kind == 0) 30L else 14L, (35 + 220 * s).toInt().coerceIn(1, 255))
+-                s >= 0.4f -> VibrationEffect.createOneShot(if (kind == 0) 30L else 14L, VibrationEffect.DEFAULT_AMPLITUDE)
++                hasAmplitude -> VibrationEffect.createOneShot(len, (35 + 220 * s).toInt().coerceIn(1, 255))
++                s >= 0.3f -> VibrationEffect.createOneShot(len, VibrationEffect.DEFAULT_AMPLITUDE)
+                 else -> null
+             }
+-            if (effect != null) play(v, effect)
+-        } catch (_: Exception) {
++            if (effect != null) play(v, effect, len)
++        } catch (e: Exception) {
++            lastError = e.javaClass.simpleName + " " + (e.message ?: "")
+         }
+@@ -199,7 +229,47 @@ class HapticEngine(
+ 
+-    private fun play(v: Vibrator, effect: VibrationEffect) {
++    /**
++     * Tries the routes one after the other until one does not throw. A "media" vibration is dropped on some
++     * Android 10 builds, so on old Android the plain call goes first.
++     */
++    private fun play(v: Vibrator, effect: VibrationEffect, len: Long) {
+         if (Build.VERSION.SDK_INT >= 33) {
+-            v.vibrate(effect, VibrationAttributes.createForUsage(VibrationAttributes.USAGE_MEDIA))
+-        } else {
+-            v.vibrate(effect, AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
++            try {
++                v.vibrate(effect, VibrationAttributes.createForUsage(VibrationAttributes.USAGE_MEDIA))
++                lastPath = "media attributes"
++                return
++            } catch (e: Exception) {
++                lastError = e.javaClass.simpleName + " " + (e.message ?: "")
++            }
++        }
++        try {
++            v.vibrate(effect)
++            lastPath = "plain effect"
++            return
++        } catch (e: Exception) {
++            lastError = e.javaClass.simpleName + " " + (e.message ?: "")
++        }
++        try {
++            @Suppress("DEPRECATION")
++            v.vibrate(len)
++            lastPath = "legacy"
++        } catch (e: Exception) {
++            lastError = e.javaClass.simpleName + " " + (e.message ?: "")
++        }
++    }
++
++    /** One long plain buzz, to check whether this device vibrates from the app at all. */
++    fun longBuzz() {
++        val v = vib ?: run { lastError = "no vibrator service"; return }
++        try {
++            v.vibrate(VibrationEffect.createOneShot(500L, VibrationEffect.DEFAULT_AMPLITUDE))
++            lastPath = "long buzz, plain effect"
++        } catch (e: Exception) {
++            lastError = e.javaClass.simpleName + " " + (e.message ?: "")
++            try {
++                @Suppress("DEPRECATION")
++                v.vibrate(500L)
++                lastPath = "long buzz, legacy"
++            } catch (e2: Exception) {
++                lastError = e2.javaClass.simpleName + " " + (e2.message ?: "")
++            }
+         }
+@@ -213,3 +283,3 @@ class HapticEngine(
+             for ((kind, str) in pattern) {
+-                handler.post { fire(kind, str, 2, d.hapticStrength) }
++                handler.post { fire(kind, str, 2, d.hapticStrength, force = true) }
+                 kotlinx.coroutines.delay(if (kind == 0) 260L else 150L)
+diff --git a/app/src/main/java/com/hwush/player/ui/App.kt b/app/src/main/java/com/hwush/player/ui/App.kt
+index febdca8..213e871 100644
+--- a/app/src/main/java/com/hwush/player/ui/App.kt
++++ b/app/src/main/java/com/hwush/player/ui/App.kt
+@@ -42,2 +42,3 @@ import androidx.compose.material3.NavigationBarItem
+ import androidx.compose.material.icons.rounded.Groups
++import androidx.compose.material.icons.rounded.GridView
+ import androidx.compose.ui.graphics.graphicsLayer
+@@ -60,2 +61,5 @@ import androidx.compose.runtime.setValue
+ import androidx.compose.ui.Modifier
++import androidx.compose.ui.input.pointer.pointerInput
++import androidx.compose.foundation.gestures.detectHorizontalDragGestures
++import androidx.compose.foundation.background
+ import androidx.compose.ui.graphics.vector.ImageVector
+@@ -86,3 +90,3 @@ internal val tabs = listOf(
+     Tab(Kind.PLAYLISTS, "Playlists", Icons.Rounded.QueueMusic),
+-    Tab(Kind.JAM, "Jam", Icons.Rounded.Groups),
++    Tab(Kind.MORE, "More", Icons.Rounded.GridView),
+ )
+@@ -93,5 +97,14 @@ internal fun visibleTabs(order: List<String>, hidden: Set<String>): List<Tab> {
+         tabs.filter { t -> order.none { it == t.kind.name } }
+-    return ordered.filter { it.kind == Kind.HOME || it.kind.name !in hidden }
++    val all = ordered.filter { it.kind == Kind.HOME || it.kind == Kind.MORE || it.kind.name !in hidden }
++    // More is always last, so the other tabs keep the order the user chose.
++    return all.filter { it.kind != Kind.MORE } + all.filter { it.kind == Kind.MORE }
+ }
+ 
++/** The phone bar holds at most four tabs plus More; the rest of the library lives on the More page. */
++internal fun phoneTabs(shown: List<Tab>): List<Tab> = shown.filter { it.kind != Kind.MORE }.take(4) + shown.filter { it.kind == Kind.MORE }
++
++/** A tab is lit when it is the root, or, for More, when the root is a screen that has no tab of its own. */
++internal fun tabSelected(ui: UiController, t: Tab, bar: List<Tab>): Boolean =
++    ui.root == t.kind || (t.kind == Kind.MORE && bar.none { it.kind == ui.root })
++
+ @Composable
+@@ -145,3 +158,4 @@ private fun MainShell(ui: UiController) {
+     val cfg = LocalConfiguration.current
+-    val tablet = cfg.smallestScreenWidthDp >= 600 && cfg.orientation == Configuration.ORIENTATION_LANDSCAPE
++    // Judged by the width, so an 8 inch tablet (about 530 dp across when upright) still gets the tablet layout when it is turned.
++    val tablet = cfg.screenWidthDp >= 700 && cfg.orientation == Configuration.ORIENTATION_LANDSCAPE
+ 
+@@ -165,2 +179,3 @@ private fun MainShell(ui: UiController) {
+         }
++        BeatEdgeGlow(ui, MaterialTheme.colorScheme.primary)
+         SelectionBar(ui, Modifier.align(androidx.compose.ui.Alignment.TopCenter))
+@@ -194,2 +209,3 @@ fun ContentRouter(ui: UiController, modifier: Modifier = Modifier, dest: Dest =
+         when (d.kind) {
++            Kind.MORE -> MoreScreen(ui)
+             Kind.JAM -> JamScreen(ui)
+@@ -245,3 +261,3 @@ private fun PhoneShell(ui: UiController) {
+     val tabHidden by ui.app.store.select { it.tabHidden }
+-    val shownTabs = visibleTabs(tabOrder, tabHidden)
++    val shownTabs = phoneTabs(visibleTabs(tabOrder, tabHidden))
+     val sideways = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+@@ -257,6 +273,6 @@ private fun PhoneShell(ui: UiController) {
+                             NavigationBarItem(
+-                                selected = ui.root == t.kind,
++                                selected = tabSelected(ui, t, shownTabs),
+                                 onClick = { ui.go(t.kind) },
+                                 icon = {
+-                                    val sel = ui.root == t.kind
++                                    val sel = tabSelected(ui, t, shownTabs)
+                                     val sc by androidx.compose.animation.core.animateFloatAsState(
+@@ -289,3 +305,3 @@ private fun PhoneShell(ui: UiController) {
+                             NavigationRailItem(
+-                                selected = ui.root == t.kind,
++                                selected = tabSelected(ui, t, shownTabs),
+                                 onClick = { ui.go(t.kind) },
+@@ -326,2 +342,3 @@ private fun TabletShell(ui: UiController, widthDp: Int) {
+     val shownTabs = visibleTabs(tabOrder, tabHidden)
++    val side by ui.app.store.select { it.playerSide }
+     Box(Modifier.fillMaxSize()) {
+@@ -338,3 +355,3 @@ private fun TabletShell(ui: UiController, widthDp: Int) {
+                         NavigationRailItem(
+-                            selected = ui.root == t.kind && ui.current.kind != Kind.SETTINGS,
++                            selected = tabSelected(ui, t, shownTabs) && ui.current.kind != Kind.SETTINGS,
+                             onClick = { ui.go(t.kind) },
+@@ -359,6 +376,6 @@ private fun TabletShell(ui: UiController, widthDp: Int) {
+             visible = ui.nowPlayingOpen,
+-            enter = androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(260)) +
+-                androidx.compose.animation.scaleIn(androidx.compose.animation.core.tween(300), initialScale = 0.94f),
+-            exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(200)) +
+-                androidx.compose.animation.scaleOut(androidx.compose.animation.core.tween(220), targetScale = 0.96f),
++            enter = androidx.compose.animation.slideInHorizontally(androidx.compose.animation.core.tween(380, easing = androidx.compose.animation.core.FastOutSlowInEasing)) { if (side == 1) it else -it } +
++                androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(260)),
++            exit = androidx.compose.animation.slideOutHorizontally(androidx.compose.animation.core.tween(300)) { if (side == 1) it else -it } +
++                androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(220)),
+         ) {
+@@ -368,2 +385,32 @@ private fun TabletShell(ui: UiController, widthDp: Int) {
+         }
++        // A thin grab handle on the player's edge: swipe it inwards to slide the player open.
++        if (!ui.nowPlayingOpen) {
++            Box(
++                Modifier
++                    .align(if (side == 1) androidx.compose.ui.Alignment.CenterEnd else androidx.compose.ui.Alignment.CenterStart)
++                    .fillMaxHeight(0.5f)
++                    .width(28.dp)
++                    .pointerInput(side) {
++                        var total = 0f
++                        detectHorizontalDragGestures(
++                            onDragStart = { total = 0f },
++                            onHorizontalDrag = { _, d ->
++                                total += d
++                                if ((side == 1 && total < -50f) || (side != 1 && total > 50f)) {
++                                    ui.nowPlayingOpen = true
++                                    total = 0f
++                                }
++                            },
++                        )
++                    },
++                contentAlignment = androidx.compose.ui.Alignment.Center,
++            ) {
++                Box(
++                    Modifier
++                        .width(4.dp)
++                        .height(56.dp)
++                        .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.28f), androidx.compose.foundation.shape.RoundedCornerShape(2.dp)),
++                )
++            }
++        }
+     }
+diff --git a/app/src/main/java/com/hwush/player/ui/Beat.kt b/app/src/main/java/com/hwush/player/ui/Beat.kt
+new file mode 100644
+index 0000000..8379a2d
+--- /dev/null
++++ b/app/src/main/java/com/hwush/player/ui/Beat.kt
+@@ -0,0 +1,65 @@
++package com.hwush.player.ui
++
++import androidx.compose.animation.core.Animatable
++import androidx.compose.animation.core.tween
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.collectAsState
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.remember
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.draw.drawBehind
++import androidx.compose.ui.geometry.Offset
++import androidx.compose.ui.graphics.Brush
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.graphicsLayer
++
++/** A 0 to 1 value that jumps on every beat and then fades, for the screen to pulse with. Stays 0 when the pulse is off. */
++@Composable
++fun rememberBeatLevel(ui: UiController, mode: Int): Float {
++    val sd by ui.app.store.data.collectAsState()
++    val tick by ui.app.haptics.beatTick.collectAsState()
++    val level = remember { Animatable(0f) }
++    val on = sd.beatPulse == 3 || sd.beatPulse == mode
++    LaunchedEffect(tick, on) {
++        if (on && tick > 0) {
++            level.snapTo(ui.app.haptics.beatStrength.coerceIn(0.2f, 1f))
++            level.animateTo(0f, tween(300))
++        } else {
++            level.snapTo(0f)
++        }
++    }
++    return if (on) level.value else 0f
++}
++
++/** Makes the artwork swell a little on each beat, when "Art glow" is on. */
++@Composable
++fun Modifier.beatArt(ui: UiController): Modifier {
++    val l = rememberBeatLevel(ui, 1)
++    return if (l <= 0f) this else this.graphicsLayer {
++        val sc = 1f + 0.045f * l
++        scaleX = sc
++        scaleY = sc
++    }
++}
++
++/** A soft glow around the screen edge on each beat, when "Edge glow" is on. */
++@Composable
++fun BeatEdgeGlow(ui: UiController, color: Color) {
++    val l = rememberBeatLevel(ui, 2)
++    if (l <= 0f) return
++    Box(
++        Modifier.fillMaxSize().drawBehind {
++            val r = kotlin.math.hypot(size.width, size.height) / 2f
++            drawRect(
++                brush = Brush.radialGradient(
++                    colors = listOf(Color.Transparent, Color.Transparent, color.copy(alpha = 0.55f * l)),
++                    center = Offset(size.width / 2f, size.height / 2f),
++                    radius = r,
++                ),
++            )
++        },
++    )
++}
+diff --git a/app/src/main/java/com/hwush/player/ui/More.kt b/app/src/main/java/com/hwush/player/ui/More.kt
+new file mode 100644
+index 0000000..587c85e
+--- /dev/null
++++ b/app/src/main/java/com/hwush/player/ui/More.kt
+@@ -0,0 +1,120 @@
++package com.hwush.player.ui
++
++import androidx.compose.foundation.background
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.Spacer
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.height
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.size
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.shape.CircleShape
++import androidx.compose.foundation.shape.RoundedCornerShape
++import androidx.compose.foundation.verticalScroll
++import androidx.compose.material.icons.Icons
++import androidx.compose.material.icons.rounded.Album
++import androidx.compose.material.icons.rounded.AutoAwesome
++import androidx.compose.material.icons.rounded.BarChart
++import androidx.compose.material.icons.rounded.CalendarMonth
++import androidx.compose.material.icons.rounded.Category
++import androidx.compose.material.icons.rounded.ContentCut
++import androidx.compose.material.icons.rounded.EmojiEvents
++import androidx.compose.material.icons.rounded.Flag
++import androidx.compose.material.icons.rounded.Folder
++import androidx.compose.material.icons.rounded.Groups
++import androidx.compose.material.icons.rounded.Headphones
++import androidx.compose.material.icons.rounded.History
++import androidx.compose.material.icons.rounded.MusicNote
++import androidx.compose.material.icons.rounded.Person
++import androidx.compose.material.icons.rounded.Settings
++import androidx.compose.material.icons.rounded.Shuffle
++import androidx.compose.material3.Icon
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.Text
++import androidx.compose.runtime.Composable
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.draw.clip
++import androidx.compose.ui.graphics.vector.ImageVector
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.unit.dp
++
++private data class MoreItem(val label: String, val hint: String, val icon: ImageVector, val dest: Dest)
++
++/** Everything that has no tab of its own: the studio tools, the insights and the rest of the library. */
++@Composable
++fun MoreScreen(ui: UiController) {
++    val studio = listOf(
++        MoreItem("Auto DJ", "Endless mixes", Icons.Rounded.Headphones, Dest(Kind.DJ)),
++        MoreItem("Turntable", "Scratch and spin", Icons.Rounded.Album, Dest(Kind.TURNTABLE)),
++        MoreItem("Editor", "Trim and edit", Icons.Rounded.ContentCut, Dest(Kind.EDITOR)),
++        MoreItem("Jam", "Listen together", Icons.Rounded.Groups, Dest(Kind.JAM)),
++    )
++    val insights = listOf(
++        MoreItem("Stats", "What you play", Icons.Rounded.BarChart, Dest(Kind.STATS)),
++        MoreItem("Wrapped", "Your year in music", Icons.Rounded.AutoAwesome, Dest(Kind.WRAPPED, "YEAR")),
++        MoreItem("Badges", "Things you unlocked", Icons.Rounded.EmojiEvents, Dest(Kind.BADGES)),
++        MoreItem("Goals", "Listening goals", Icons.Rounded.Flag, Dest(Kind.GOALS)),
++        MoreItem("History", "Played recently", Icons.Rounded.History, Dest(Kind.HISTORY)),
++    )
++    val library = listOf(
++        MoreItem("Artists", "By artist", Icons.Rounded.Person, Dest(Kind.ARTISTS)),
++        MoreItem("Genres", "By genre", Icons.Rounded.Category, Dest(Kind.GENRES)),
++        MoreItem("Years", "By year", Icons.Rounded.CalendarMonth, Dest(Kind.YEARS)),
++        MoreItem("Folders", "By folder", Icons.Rounded.Folder, Dest(Kind.FOLDERS)),
++        MoreItem("Mixes", "Made for you", Icons.Rounded.Shuffle, Dest(Kind.MIXES)),
++        MoreItem("Composers", "By composer", Icons.Rounded.MusicNote, Dest(Kind.COMPOSERS)),
++    )
++    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
++        Text("More", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp, bottom = 8.dp))
++        MoreRow(MoreItem("Settings", "Theme, playback, haptics, backup", Icons.Rounded.Settings, Dest(Kind.SETTINGS)), ui, Modifier.fillMaxWidth())
++        MoreSection("Studio", studio, ui)
++        MoreSection("Insights", insights, ui)
++        MoreSection("Library", library, ui)
++        Spacer(Modifier.height(24.dp))
++    }
++}
++
++@Composable
++private fun MoreSection(title: String, items: List<MoreItem>, ui: UiController) {
++    Text(
++        title,
++        style = MaterialTheme.typography.titleSmall,
++        fontWeight = FontWeight.SemiBold,
++        color = MaterialTheme.colorScheme.primary,
++        modifier = Modifier.padding(start = 4.dp, top = 20.dp, bottom = 8.dp),
++    )
++    items.chunked(2).forEach { pair ->
++        Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
++            pair.forEach { MoreRow(it, ui, Modifier.weight(1f)) }
++            if (pair.size == 1) Spacer(Modifier.weight(1f))
++        }
++    }
++}
++
++@Composable
++private fun MoreRow(item: MoreItem, ui: UiController, modifier: Modifier) {
++    Row(
++        modifier
++            .clip(RoundedCornerShape(24.dp))
++            .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f))
++            .clickable { ui.open(item.dest) }
++            .padding(14.dp),
++        verticalAlignment = Alignment.CenterVertically,
++    ) {
++        Box(
++            Modifier.size(40.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)),
++            contentAlignment = Alignment.Center,
++        ) { Icon(item.icon, null, tint = MaterialTheme.colorScheme.primary) }
++        Spacer(Modifier.size(12.dp))
++        Column(Modifier.weight(1f)) {
++            Text(item.label, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1)
++            Text(item.hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
++        }
++    }
++}
+diff --git a/app/src/main/java/com/hwush/player/ui/NowPlaying.kt b/app/src/main/java/com/hwush/player/ui/NowPlaying.kt
+index 5315766..3836594 100644
+--- a/app/src/main/java/com/hwush/player/ui/NowPlaying.kt
++++ b/app/src/main/java/com/hwush/player/ui/NowPlaying.kt
+@@ -331,3 +331,3 @@ private fun NowTab(ui: UiController, pui: PlayerUi, track: Track?, onClose: (()
+             ) { tr ->
+-                Cover(tr, Modifier.fillMaxSize(), 380.dp, if (disc) androidx.compose.foundation.shape.CircleShape else RoundedCornerShape(26.dp))
++                Cover(tr, Modifier.fillMaxSize().beatArt(ui), 380.dp, if (disc) androidx.compose.foundation.shape.CircleShape else RoundedCornerShape(26.dp))
+             }
+diff --git a/app/src/main/java/com/hwush/player/ui/Settings.kt b/app/src/main/java/com/hwush/player/ui/Settings.kt
+index b44e299..be90b61 100644
+--- a/app/src/main/java/com/hwush/player/ui/Settings.kt
++++ b/app/src/main/java/com/hwush/player/ui/Settings.kt
+@@ -20,2 +20,4 @@ import androidx.compose.foundation.layout.Spacer
+ import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.fillMaxHeight
++import androidx.compose.foundation.layout.width
+ import androidx.compose.foundation.layout.fillMaxWidth
+@@ -197,20 +199,21 @@ fun SettingsScreen(ui: UiController) {
+ 
++    val wide = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 720
++    var page by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf<String?>(null) }
++    var query by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf("") }
++    val cur: String? = page ?: if (wide) "Appearance" else null
++    androidx.activity.compose.BackHandler(enabled = page != null && !wide) { page = null }
+     // On a wide tablet screen the settings stay in a readable column in the middle.
+-    val sidePad = ((androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp - 900).coerceAtLeast(0) / 2).dp
++    val sidePad = if (wide) 0.dp else ((androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp - 900).coerceAtLeast(0) / 2).dp
+     Column(Modifier.fillMaxSize().padding(horizontal = sidePad)) {
+         Row(Modifier.fillMaxWidth().padding(start = 4.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+-            IconButton(onClick = { ui.back() }) { Icon(Icons.Rounded.ArrowBack, "Back") }
+-            Text("Settings", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
++            IconButton(onClick = { if (page != null && !wide) page = null else ui.back() }) { Icon(Icons.Rounded.ArrowBack, "Back") }
++            Text(if (wide) "Settings" else (page ?: "Settings"), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+         }
+-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(bottom = 32.dp)) {
+-
+-            Row(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
+-                androidx.compose.material3.AssistChip(onClick = { ui.open(Dest(Kind.THEME)) }, label = { Text("Theme builder") })
+-                androidx.compose.material3.AssistChip(onClick = { ui.open(Dest(Kind.WIDGETS)) }, label = { Text("Widgets") })
+-                androidx.compose.material3.AssistChip(onClick = { ui.open(Dest(Kind.ALARMS)) }, label = { Text("Alarm clock") })
+-            }
+-            Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
+-                androidx.compose.material3.AssistChip(onClick = { ui.open(Dest(Kind.HEALTH)) }, label = { Text("Recycle bin and health") })
++        Row(Modifier.weight(1f).fillMaxWidth()) {
++            if (wide || page == null) {
++                SettingsCategories(ui, cur, query, { query = it }, { page = it }, if (wide) Modifier.width(320.dp).fillMaxHeight() else Modifier.weight(1f).fillMaxHeight())
+             }
+-
++            if (cur != null) {
++        Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()).padding(bottom = 32.dp)) {
++            if (cur == "Appearance") {
+             SettingTitle("Appearance")
+@@ -254,2 +257,4 @@ fun SettingsScreen(ui: UiController) {
+ 
++            }
++            if (cur == "Library") {
+             SettingTitle("Library")
+@@ -286,2 +291,4 @@ fun SettingsScreen(ui: UiController) {
+ 
++            }
++            if (cur == "Playback") {
+             SettingTitle("Playback")
+@@ -355,2 +362,4 @@ fun SettingsScreen(ui: UiController) {
+             if (scrobbleOpen.value) ScrobbleDialog(ui) { scrobbleOpen.value = false }
++            }
++            if (cur == "Haptics") {
+             SettingTitle("Beat haptics")
+@@ -358,3 +367,3 @@ fun SettingsScreen(ui: UiController) {
+                 "Vibrate to the beat",
+-                if (app.haptics.available) "The phone buzzes with the music: a heavy thud on kicks and bass, a light tick on snares and hi-hats. Each song is analysed once on the phone, so the first play of a song can take a few seconds to start. Works with the screen off while music plays." else "This phone has no vibration motor.",
++                if (app.haptics.available) "Buzz with the music: a heavy thud on kicks and bass, a light tick on snares and hi-hats. Each song is analysed once, so the first play can take a few seconds." else "This device says it has no vibration motor. The beat pulse below still works.",
+                 sd.hapticOn,
+@@ -364,2 +373,7 @@ fun SettingsScreen(ui: UiController) {
+             }
++            SettingLabel("Beat pulse on screen", "The artwork or the screen edge pulses on the beat. Works even with no vibration motor.")
++            Choices(listOf("Off" to 0, "Art glow" to 1, "Edge glow" to 2, "Both" to 3), sd.beatPulse) { v ->
++                app.store.update { d -> d.copy(beatPulse = v) }
++                app.haptics.refresh()
++            }
+             if (sd.hapticOn) {
+@@ -376,2 +390,12 @@ fun SettingsScreen(ui: UiController) {
+                 )
++                SettingLabel(
++                    "Pulse length: ${if (sd.hapticPulseMs == 0) "Auto" else sd.hapticPulseMs.toString() + " ms"}",
++                    "Longer pulses are easier to feel on tablets with weak motors. Auto picks for you.",
++                )
++                androidx.compose.material3.Slider(
++                    value = sd.hapticPulseMs.toFloat(),
++                    onValueChange = { v -> app.store.update { d -> d.copy(hapticPulseMs = if (v < 10f) 0 else (v / 5f).toInt() * 5) } },
++                    valueRange = 0f..120f,
++                    modifier = Modifier.padding(horizontal = 16.dp),
++                )
+                 SettingLabel(
+@@ -386,4 +410,13 @@ fun SettingsScreen(ui: UiController) {
+                 )
+-                SettingSwitchlessRow("Feel it", "Plays a short test pattern with the settings above.") { app.haptics.test() }
+             }
++            val hStatus = remember { androidx.compose.runtime.mutableStateOf(app.haptics.status()) }
++            SettingSwitchlessRow("Feel it", "Plays a short test pattern with the settings above.") {
++                app.haptics.test()
++                hStatus.value = app.haptics.status()
++            }
++            SettingSwitchlessRow("Long buzz test", "One half second buzz. If you feel this but not the beat, the song analysis is the problem.") {
++                app.haptics.longBuzz()
++                hStatus.value = app.haptics.status()
++            }
++            SettingSwitchlessRow("Check status", hStatus.value) { hStatus.value = app.haptics.status() }
+             SettingTitle("Volume and control")
+@@ -413,2 +446,4 @@ fun SettingsScreen(ui: UiController) {
+             ) { v -> app.store.update { d -> d.copy(remoteControl = v) } }
++            }
++            if (cur == "Integrations") {
+             SettingTitle("Discord")
+@@ -452,3 +487,7 @@ fun SettingsScreen(ui: UiController) {
+ 
++            }
++            if (cur == "Appearance") {
+             SettingTitle("Layout")
++            SettingLabel("Tablet player side", "Which side of the screen the cover sits on. The player slides in from that edge, and you can swipe the little handle on that edge to open it.")
++            Choices(listOf("Cover left" to 0, "Cover right" to 1), sd.playerSide) { v -> app.store.update { d -> d.copy(playerSide = v) } }
+             SettingLabel("Home sections", "Move sections up or down, or switch them off.")
+@@ -461,3 +500,3 @@ fun SettingsScreen(ui: UiController) {
+             OrderEditor(
+-                labels = tabs.map { it.kind.name to it.label },
++                labels = tabs.filter { it.kind != Kind.MORE }.map { it.kind.name to it.label },
+                 order = sd.tabOrder,
+@@ -467,2 +506,4 @@ fun SettingsScreen(ui: UiController) {
+ 
++            }
++            if (cur == "Appearance") {
+             SettingTitle("Background")
+@@ -524,2 +565,4 @@ fun SettingsScreen(ui: UiController) {
+             }
++            }
++            if (cur == "Appearance") {
+             SettingTitle("Fluid background")
+@@ -560,2 +603,4 @@ fun SettingsScreen(ui: UiController) {
+             }
++            }
++            if (cur == "Appearance") {
+             SettingTitle("Player look")
+@@ -570,4 +615,8 @@ fun SettingsScreen(ui: UiController) {
+             }
++            }
++            if (cur == "Appearance") {
+             SettingTitle("Quick access")
+             SettingLabel("Quick settings tile", "Pull down the quick settings panel, tap the pencil, and add the Hwush tile to play and pause from anywhere.")
++            }
++            if (cur == "Appearance") {
+             SettingTitle("Effects")
+@@ -622,2 +671,4 @@ fun SettingsScreen(ui: UiController) {
+ 
++            }
++            if (cur == "Lock screen") {
+             SettingTitle("Lock screen player")
+@@ -646,2 +697,4 @@ fun SettingsScreen(ui: UiController) {
+ 
++            }
++            if (cur == "Advanced") {
+             SettingTitle("Background playback")
+@@ -658,2 +711,4 @@ fun SettingsScreen(ui: UiController) {
+ 
++            }
++            if (cur == "Backup and about") {
+             SettingTitle("Backup")
+@@ -666,2 +721,4 @@ fun SettingsScreen(ui: UiController) {
+ 
++            }
++            if (cur == "Backup and about") {
+             SettingTitle("About")
+@@ -684,2 +741,82 @@ fun SettingsScreen(ui: UiController) {
+             }
++            }
++        }
++            }
++        }
++    }
++}
++
++private data class SettingsCat(val name: String, val hint: String, val keys: String)
++
++private val settingsCats = listOf(
++    SettingsCat("Appearance", "Theme, colours, backgrounds, layout and effects", "theme dark light amoled black colour accent background fluid blur layout home tabs player look effects glass wallpaper surface style quick tile"),
++    SettingsCat("Library", "What counts as music, folders, sorting", "library folders scan sort hide short duration genres years artists"),
++    SettingsCat("Playback", "Crossfade, gapless, replay gain, lyrics, volume", "playback crossfade gapless replay gain speed skip silence lyrics scrobble listenbrainz last.fm sleep volume loudness ceiling remote control notification"),
++    SettingsCat("Haptics", "Feel the beat, test your vibration, beat pulse", "haptics haptic vibrate vibration beat buzz pulse glow feel it"),
++    SettingsCat("Integrations", "Discord and friends", "discord presence rich integrations"),
++    SettingsCat("Lock screen", "The lock screen player", "lock screen player cover"),
++    SettingsCat("Backup and about", "Export, restore, library tools, version", "backup restore export import version about tools clean"),
++    SettingsCat("Advanced", "Background playback and rare tweaks", "advanced battery background cache analysis debug optimisation"),
++)
++
++@Composable
++private fun SettingsCategories(
++    ui: UiController,
++    current: String?,
++    query: String,
++    onQuery: (String) -> Unit,
++    onPick: (String) -> Unit,
++    modifier: Modifier,
++) {
++    val q = query.trim().lowercase()
++    val shown = if (q.isEmpty()) settingsCats else settingsCats.filter { (it.name + " " + it.hint + " " + it.keys).lowercase().contains(q) }
++    val tools = listOf(
++        Triple("Theme builder", "Make your own colours", Kind.THEME),
++        Triple("Widgets", "Home screen widgets", Kind.WIDGETS),
++        Triple("Alarm clock", "Wake up to music", Kind.ALARMS),
++        Triple("Recycle bin and health", "Deleted songs and library checks", Kind.HEALTH),
++    ).filter { q.isEmpty() || (it.first + " " + it.second).lowercase().contains(q) }
++    Column(modifier.verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp)) {
++        androidx.compose.material3.OutlinedTextField(
++            value = query,
++            onValueChange = onQuery,
++            singleLine = true,
++            placeholder = { Text("Search settings") },
++            shape = androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
++            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
++        )
++        shown.forEach { c ->
++            val sel = c.name == current
++            Column(
++                Modifier.fillMaxWidth().padding(vertical = 2.dp)
++                    .clip(androidx.compose.foundation.shape.RoundedCornerShape(20.dp))
++                    .background(if (sel) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
++                    .clickable { onPick(c.name) }
++                    .padding(horizontal = 16.dp, vertical = 12.dp),
++            ) {
++                Text(c.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
++                Text(c.hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
++            }
++        }
++        if (tools.isNotEmpty()) {
++            Text(
++                "Tools",
++                style = MaterialTheme.typography.labelLarge,
++                color = MaterialTheme.colorScheme.primary,
++                modifier = Modifier.padding(start = 16.dp, top = 16.dp, bottom = 4.dp),
++            )
++            tools.forEach { (name, hint, kind) ->
++                Column(
++                    Modifier.fillMaxWidth().padding(vertical = 2.dp)
++                        .clip(androidx.compose.foundation.shape.RoundedCornerShape(20.dp))
++                        .clickable { ui.open(Dest(kind)) }
++                        .padding(horizontal = 16.dp, vertical = 10.dp),
++                ) {
++                    Text(name, style = MaterialTheme.typography.titleSmall)
++                    Text(hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
++                }
++            }
++        }
++        if (shown.isEmpty() && tools.isEmpty()) {
++            Text("Nothing matches that", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+         }
+diff --git a/app/src/main/java/com/hwush/player/ui/TabletPlayer.kt b/app/src/main/java/com/hwush/player/ui/TabletPlayer.kt
+index 759c5d5..99a8f19 100644
+--- a/app/src/main/java/com/hwush/player/ui/TabletPlayer.kt
++++ b/app/src/main/java/com/hwush/player/ui/TabletPlayer.kt
+@@ -84,2 +84,3 @@ fun TabletPlayer(ui: UiController, onClose: () -> Unit) {
+     var tab by remember { mutableIntStateOf(0) }
++    val coverSide by app.store.select { it.playerSide }
+     val swipe = rememberCoverSwipe(holder)
+@@ -109,3 +110,4 @@ fun TabletPlayer(ui: UiController, onClose: () -> Unit) {
+         Row(Modifier.fillMaxSize().systemBarsPadding().padding(horizontal = if (compact) 16.dp else 28.dp, vertical = if (compact) 6.dp else 16.dp)) {
+-            // ---- left: cover and names
++            // ---- the two halves, cover and names on one side, lyrics or queue and the controls on the other
++            val coverPane: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {
+             Column(
+@@ -146,3 +148,3 @@ fun TabletPlayer(ui: UiController, onClose: () -> Unit) {
+                     ) { tr ->
+-                        Cover(tr, Modifier.fillMaxSize(), 560.dp, if (disc) androidx.compose.foundation.shape.CircleShape else RoundedCornerShape(28.dp))
++                        Cover(tr, Modifier.fillMaxSize().beatArt(ui), 560.dp, if (disc) androidx.compose.foundation.shape.CircleShape else RoundedCornerShape(28.dp))
+                     }
+@@ -175,4 +177,4 @@ fun TabletPlayer(ui: UiController, onClose: () -> Unit) {
+             }
+-            Spacer(Modifier.width(28.dp))
+-            // ---- right: lyrics or queue, then the controls
++            }
++            val listPane: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {
+             Column(Modifier.weight(0.54f).fillMaxHeight()) {
+@@ -229,2 +231,12 @@ fun TabletPlayer(ui: UiController, onClose: () -> Unit) {
+             }
++            }
++            if (coverSide == 0) {
++                coverPane()
++                Spacer(Modifier.width(28.dp))
++                listPane()
++            } else {
++                listPane()
++                Spacer(Modifier.width(28.dp))
++                coverPane()
++            }
+         }
+diff --git a/app/src/main/java/com/hwush/player/ui/UiController.kt b/app/src/main/java/com/hwush/player/ui/UiController.kt
+index f36fbc7..15e410c 100644
+--- a/app/src/main/java/com/hwush/player/ui/UiController.kt
++++ b/app/src/main/java/com/hwush/player/ui/UiController.kt
+@@ -14,3 +14,3 @@ import kotlinx.coroutines.launch
+ 
+-enum class Kind { JAM, DJ, TURNTABLE, EDITOR, COMPOSERS, COMPOSER, ALBUMARTISTS, ALBUMARTIST, PEQ, NEWS, HEALTH, THEME, WIDGETS, ALARMS, MIXES, BADGES, GOALS, FILTER, BOOKS, SONGINFO, HISTORY, FIXFILES, QUIZ, WRAPPED, STATS, HOME, GENRES, GENRE, YEARS, YEAR, DUPES, SONGS, ALBUMS, ARTISTS, FOLDERS, PLAYLISTS, SETTINGS, ALBUM, ARTIST, FOLDER, PLAYLIST }
++enum class Kind { MORE, JAM, DJ, TURNTABLE, EDITOR, COMPOSERS, COMPOSER, ALBUMARTISTS, ALBUMARTIST, PEQ, NEWS, HEALTH, THEME, WIDGETS, ALARMS, MIXES, BADGES, GOALS, FILTER, BOOKS, SONGINFO, HISTORY, FIXFILES, QUIZ, WRAPPED, STATS, HOME, GENRES, GENRE, YEARS, YEAR, DUPES, SONGS, ALBUMS, ARTISTS, FOLDERS, PLAYLISTS, SETTINGS, ALBUM, ARTIST, FOLDER, PLAYLIST }
++
+diff --git a/app/src/main/java/com/hwush/player/ui/WhatsNew.kt b/app/src/main/java/com/hwush/player/ui/WhatsNew.kt
+index f6d32b0..59494ee 100644
+--- a/app/src/main/java/com/hwush/player/ui/WhatsNew.kt
++++ b/app/src/main/java/com/hwush/player/ui/WhatsNew.kt
+@@ -34,2 +34,14 @@ object Changelog {
+     val releases = listOf(
++        Release(
++            "3.10.0",
++            "A cleaner Hwush",
++            listOf(
++                "Settings is now a category list with search, and two panes on a tablet",
++                "New More page: Studio (Auto DJ, Turntable, Editor, Jam), Insights (Stats, Wrapped, Badges) and the rest of your library",
++                "Tablet layout now works on 8 inch tablets when turned sideways",
++                "Tablet player slides in from the edge you pick, with a swipe handle, and the cover can sit on either side",
++                "Beat pulse: the artwork or the screen edge pulses to the beat, even on devices with no vibration motor",
++                "Haptics fixes: longer pulses for weak motors, a status line, a long buzz test and several fallback ways to vibrate",
++            ),
++        ),
+         Release(
