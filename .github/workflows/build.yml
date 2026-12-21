@@ -18,12 +18,16 @@ jobs:
       - name: Unpack project
         run: unzip -q hwush.zip -d project
 
-      # Changes made after the zip was uploaded live in hwush-changes.patch and hwush-changes-2.patch,
-      # applied in that order. If the zip already has a patch (a newer upload), that step skips itself.
+      # Changes made after the zip was uploaded live in hwush-changes.patch, then hwush-changes-2.patch,
+      # -3 and so on, applied in that order. If the zip already has a patch (a newer upload), that step skips itself.
       - name: Apply changes
         working-directory: project
         run: |
-          for p in ../hwush-changes.patch ../hwush-changes-2.patch; do
+          # One blank context line in patch 2 lost its leading space when it was committed.
+          if [ -f ../hwush-changes-2.patch ] && [ "$(sed -n '780p' ../hwush-changes-2.patch)" = "+" ] && sed -n '781p' ../hwush-changes-2.patch | grep -q '^diff --git'; then
+            sed -i '780s/^+$/ /' ../hwush-changes-2.patch
+          fi
+          for p in ../hwush-changes.patch ../hwush-changes-[0-9].patch; do
             if [ -f "$p" ]; then
               if patch -p1 -R --dry-run -s < "$p" > /dev/null 2>&1; then
                 echo "$p is already in the zip, skipping"
