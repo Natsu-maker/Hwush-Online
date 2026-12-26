@@ -1,0 +1,139 @@
+diff --git a/app/src/main/java/com/hwush/player/ui/App.kt b/app/src/main/java/com/hwush/player/ui/App.kt
+--- a/app/src/main/java/com/hwush/player/ui/App.kt
++++ b/app/src/main/java/com/hwush/player/ui/App.kt
+@@ -270,25 +270,3 @@ private fun PhoneShell(ui: UiController) {
+                     MiniPlayer(ui)
+-                    NavigationBar(containerColor = barColor(ui)) {
+-                        shownTabs.forEach { t ->
+-                            NavigationBarItem(
+-                                selected = tabSelected(ui, t, shownTabs),
+-                                onClick = { ui.go(t.kind) },
+-                                icon = {
+-                                    val sel = tabSelected(ui, t, shownTabs)
+-                                    val sc by androidx.compose.animation.core.animateFloatAsState(
+-                                        if (sel) 1.18f else 1f,
+-                                        androidx.compose.animation.core.spring(0.35f, 500f),
+-                                        label = "navBounce",
+-                                    )
+-                                    Icon(t.icon, t.label, Modifier.graphicsLayer { scaleX = sc; scaleY = sc })
+-                                },
+-                                label = { Text(t.label, maxLines = 1) },
+-                                colors = androidx.compose.material3.NavigationBarItemDefaults.colors(
+-                                    indicatorColor = androidx.compose.ui.graphics.Color.Transparent,
+-                                    selectedIconColor = MaterialTheme.colorScheme.primary,
+-                                    selectedTextColor = MaterialTheme.colorScheme.primary,
+-                                ),
+-                            )
+-                        }
+-                    }
++                    GlidingNavBar(shownTabs, { tabSelected(ui, it, shownTabs) }, { ui.go(it.kind) }, barColor(ui))
+                 }
+diff --git a/app/src/main/java/com/hwush/player/ui/More.kt b/app/src/main/java/com/hwush/player/ui/More.kt
+--- a/app/src/main/java/com/hwush/player/ui/More.kt
++++ b/app/src/main/java/com/hwush/player/ui/More.kt
+@@ -72,4 +72,14 @@ fun MoreScreen(ui: UiController) {
+     )
+-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
+-        Text("More", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp, bottom = 8.dp))
++    Column(Modifier.fillMaxSize().elasticPull().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
++        Row(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
++            Text("More", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
++            MenuFromButton(
++                listOf(
++                    "Settings" to { ui.open(Dest(Kind.SETTINGS)) },
++                    "Theme builder" to { ui.open(Dest(Kind.THEME)) },
++                    "Widgets" to { ui.open(Dest(Kind.WIDGETS)) },
++                    "Recycle bin and health" to { ui.open(Dest(Kind.HEALTH)) },
++                ),
++            )
++        }
+         MoreRow(MoreItem("Settings", "Theme, playback, haptics, backup", Icons.Rounded.Settings, Dest(Kind.SETTINGS)), ui, Modifier.fillMaxWidth())
+diff --git a/app/src/main/java/com/hwush/player/ui/Motion.kt b/app/src/main/java/com/hwush/player/ui/Motion.kt
+--- a/app/src/main/java/com/hwush/player/ui/Motion.kt
++++ b/app/src/main/java/com/hwush/player/ui/Motion.kt
+@@ -94,5 +94,3 @@ fun AnimatedHeart(
+     IconButton(onClick = onClick, modifier = modifier.burst(fav, tint)) {
+-        Icon(
+-            if (fav) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+-            "Favorite",
++        Box(
+             Modifier.graphicsLayer {
+@@ -101,4 +99,7 @@ fun AnimatedHeart(
+             },
+-            tint = color,
+-        )
++            contentAlignment = Alignment.Center,
++        ) {
++            LiquidHeartFill(fav, tint, Icons.Rounded.Favorite)
++            Icon(Icons.Rounded.FavoriteBorder, "Favorite", tint = color)
++        }
+     }
+diff --git a/app/src/main/java/com/hwush/player/ui/NowPlaying.kt b/app/src/main/java/com/hwush/player/ui/NowPlaying.kt
+--- a/app/src/main/java/com/hwush/player/ui/NowPlaying.kt
++++ b/app/src/main/java/com/hwush/player/ui/NowPlaying.kt
+@@ -331,3 +331,3 @@ private fun NowTab(ui: UiController, pui: PlayerUi, track: Track?, onClose: (()
+             ) { tr ->
+-                Cover(tr, Modifier.fillMaxSize().beatArt(ui), 380.dp, if (disc) androidx.compose.foundation.shape.CircleShape else RoundedCornerShape(26.dp))
++                Cover(tr, Modifier.fillMaxSize().beatArt(ui).dragTilt(), 380.dp, if (disc) androidx.compose.foundation.shape.CircleShape else RoundedCornerShape(26.dp))
+             }
+diff --git a/app/src/main/java/com/hwush/player/ui/Screens.kt b/app/src/main/java/com/hwush/player/ui/Screens.kt
+--- a/app/src/main/java/com/hwush/player/ui/Screens.kt
++++ b/app/src/main/java/com/hwush/player/ui/Screens.kt
+@@ -119,3 +119,6 @@ fun SongsScreen(ui: UiController) {
+     val list = remember(all, sortKey, desc, q) { sortTracks(filterTracks(all, q), sortKey, desc) }
+-    if (loaded && all.isEmpty()) {
++    androidx.compose.animation.Crossfade(targetState = loaded || all.isNotEmpty(), label = "songsReady") { ready ->
++    if (!ready) {
++        SkeletonRows()
++    } else if (loaded && all.isEmpty()) {
+         EmptyLibrary(ui)
+@@ -141,2 +144,3 @@ fun SongsScreen(ui: UiController) {
+     }
++    }
+ }
+@@ -806,3 +810,3 @@ private fun PlSelectionBar(count: Int, onClose: () -> Unit, onAll: () -> Unit, o
+             Spacer(Modifier.weight(1f))
+-            TextButton(onClick = onDelete) { Text("Delete", color = MaterialTheme.colorScheme.error) }
++            HoldToConfirm("Hold to delete", onConfirm = onDelete)
+         }
+diff --git a/app/src/main/java/com/hwush/player/ui/Settings.kt b/app/src/main/java/com/hwush/player/ui/Settings.kt
+--- a/app/src/main/java/com/hwush/player/ui/Settings.kt
++++ b/app/src/main/java/com/hwush/player/ui/Settings.kt
+@@ -92,3 +92,3 @@ private fun SettingSwitch(title: String, hint: String?, checked: Boolean, onChan
+         }
+-        Switch(checked = checked, onCheckedChange = onChange)
++        SquashSwitch(checked)
+     }
+@@ -217,3 +217,3 @@ fun SettingsScreen(ui: UiController) {
+             if (cur != null) {
+-        Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()).padding(bottom = 32.dp)) {
++        Column(Modifier.weight(1f).fillMaxHeight().elasticPull().verticalScroll(rememberScrollState()).padding(bottom = 32.dp)) {
+             if (cur == "Appearance") {
+@@ -267,3 +267,4 @@ fun SettingsScreen(ui: UiController) {
+             Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+-                OutlinedButton(onClick = { app.library.refresh(); ui.say("Scanning your music") }) { Text("Scan again") }
++                val scanning by app.library.loading.collectAsState()
++                ProgressButton("Scan again", scanning, { app.library.refresh(); ui.say("Scanning your music") })
+                 if (sd.hidden.isNotEmpty()) {
+@@ -779,11 +780,4 @@ private fun SettingsCategories(
+     ).filter { q.isEmpty() || (it.first + " " + it.second).lowercase().contains(q) }
+-    Column(modifier.verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp)) {
+-        androidx.compose.material3.OutlinedTextField(
+-            value = query,
+-            onValueChange = onQuery,
+-            singleLine = true,
+-            placeholder = { Text("Search settings") },
+-            shape = androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+-            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+-        )
++    Column(modifier.elasticPull().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp)) {
++        UnrollSearch(query, onQuery, "Search settings", Modifier.padding(bottom = 8.dp))
+         shown.forEach { c ->
+diff --git a/app/src/main/java/com/hwush/player/ui/TabletPlayer.kt b/app/src/main/java/com/hwush/player/ui/TabletPlayer.kt
+--- a/app/src/main/java/com/hwush/player/ui/TabletPlayer.kt
++++ b/app/src/main/java/com/hwush/player/ui/TabletPlayer.kt
+@@ -148,3 +148,3 @@ fun TabletPlayer(ui: UiController, onClose: () -> Unit) {
+                     ) { tr ->
+-                        Cover(tr, Modifier.fillMaxSize().beatArt(ui), 560.dp, if (disc) androidx.compose.foundation.shape.CircleShape else RoundedCornerShape(28.dp))
++                        Cover(tr, Modifier.fillMaxSize().beatArt(ui).dragTilt(), 560.dp, if (disc) androidx.compose.foundation.shape.CircleShape else RoundedCornerShape(28.dp))
+                     }
