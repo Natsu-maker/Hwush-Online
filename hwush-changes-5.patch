@@ -1,0 +1,187 @@
+diff --git a/app/src/main/java/com/hwush/player/data/Store.kt b/app/src/main/java/com/hwush/player/data/Store.kt
+index edc72c8..98a9235 100644
+--- a/app/src/main/java/com/hwush/player/data/Store.kt
++++ b/app/src/main/java/com/hwush/player/data/Store.kt
+@@ -93,3 +93,7 @@ data class StoreData(
+     val wallMode: Int = 0, // 0 fluid, 1 your picture, 2 picture with fluid
+-    val wallBlur: Float = 0.3f,
++    val wallBlur: Float = 0f,
++    val wallFit: Int = 0, // 0 fill, 1 fit, 2 stretch
++    val wallZoom: Float = 1f,
++    val wallX: Float = 0.5f,
++    val wallY: Float = 0.5f,
+     val wallDim: Float = 0.35f,
+@@ -348,2 +352,6 @@ object StoreJson {
+         o.put("wallBlur", d.wallBlur.toDouble())
++        o.put("wallFit", d.wallFit)
++        o.put("wallZoom", d.wallZoom.toDouble())
++        o.put("wallX", d.wallX.toDouble())
++        o.put("wallY", d.wallY.toDouble())
+         o.put("wallDim", d.wallDim.toDouble())
+@@ -612,2 +620,6 @@ object StoreJson {
+             wallBlur = o.optDouble("wallBlur", b.wallBlur.toDouble()).toFloat(),
++            wallFit = o.optInt("wallFit", b.wallFit),
++            wallZoom = o.optDouble("wallZoom", b.wallZoom.toDouble()).toFloat(),
++            wallX = o.optDouble("wallX", b.wallX.toDouble()).toFloat(),
++            wallY = o.optDouble("wallY", b.wallY.toDouble()).toFloat(),
+             wallDim = o.optDouble("wallDim", b.wallDim.toDouble()).toFloat(),
+diff --git a/app/src/main/java/com/hwush/player/ui/AppFluid.kt b/app/src/main/java/com/hwush/player/ui/AppFluid.kt
+index 7ed9d1c..be4ec37 100644
+--- a/app/src/main/java/com/hwush/player/ui/AppFluid.kt
++++ b/app/src/main/java/com/hwush/player/ui/AppFluid.kt
+@@ -35,2 +35,3 @@ import kotlin.math.exp
+ import kotlin.math.hypot
++import androidx.compose.ui.graphics.graphicsLayer
+ import kotlin.math.max
+@@ -224,5 +225,28 @@ fun AppFluid(ui: UiController, touch: FluidTouch, modifier: Modifier = Modifier)
+         if (w0 != null) {
++            val fit = sd.wallFit
++            val zoom = sd.wallZoom.coerceIn(1f, 3f)
++            val ax = sd.wallX.coerceIn(0f, 1f)
++            val ay = sd.wallY.coerceIn(0f, 1f)
++            if (fit == 1) {
++                // Fit shows the whole picture, so the bars around it are filled with a dimmed, enlarged copy.
++                androidx.compose.foundation.Image(
++                    bitmap = w0, contentDescription = null, contentScale = androidx.compose.ui.layout.ContentScale.Crop,
++                    filterQuality = androidx.compose.ui.graphics.FilterQuality.Low,
++                    modifier = Modifier.fillMaxSize().graphicsLayer { alpha = 0.45f; scaleX = 1.3f; scaleY = 1.3f },
++                )
++            }
+             androidx.compose.foundation.Image(
+-                bitmap = w0, contentDescription = null, contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+-                filterQuality = androidx.compose.ui.graphics.FilterQuality.Low, modifier = Modifier.fillMaxSize(),
++                bitmap = w0, contentDescription = null,
++                contentScale = when (fit) {
++                    1 -> androidx.compose.ui.layout.ContentScale.Fit
++                    2 -> androidx.compose.ui.layout.ContentScale.FillBounds
++                    else -> androidx.compose.ui.layout.ContentScale.Crop
++                },
++                alignment = androidx.compose.ui.BiasAlignment(ax * 2f - 1f, ay * 2f - 1f),
++                filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
++                modifier = Modifier.fillMaxSize().graphicsLayer {
++                    scaleX = zoom
++                    scaleY = zoom
++                    transformOrigin = androidx.compose.ui.graphics.TransformOrigin(ax, ay)
++                },
+             )
+@@ -384,3 +408,6 @@ private fun lerpTo(c: Color, k: Float): Color = androidx.compose.ui.graphics.ler
+ 
+-/** Reads the picture the user chose. More blur just means a smaller copy that gets stretched back up. */
++/**
++ * Reads the picture the user chose at close to its full size, so it stays sharp. Only when the blur slider is
++ * raised is a smaller copy made and softened with a real box blur, so it blurs smoothly instead of going blocky.
++ */
+ private fun loadWallpaper(ctx: android.content.Context, blur: Float): androidx.compose.ui.graphics.ImageBitmap? {
+@@ -389,8 +416,19 @@ private fun loadWallpaper(ctx: android.content.Context, blur: Float): androidx.c
+         if (!f.exists()) return null
+-        val bmp = android.graphics.BitmapFactory.decodeFile(f.absolutePath) ?: return null
+-        val k = 1f + blur.coerceIn(0f, 1f) * 28f
+-        val w = (bmp.width / k).toInt().coerceAtLeast(24)
+-        val h = (bmp.height / k).toInt().coerceAtLeast(24)
+-        val small = if (k > 1.2f) android.graphics.Bitmap.createScaledBitmap(bmp, w, h, true) else bmp
+-        small.asImageBitmap()
++        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
++        android.graphics.BitmapFactory.decodeFile(f.absolutePath, bounds)
++        var sample = 1
++        while (bounds.outWidth / sample > 3000 || bounds.outHeight / sample > 3000) sample *= 2
++        val bmp = android.graphics.BitmapFactory.decodeFile(f.absolutePath, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
++        val k = blur.coerceIn(0f, 1f)
++        if (k < 0.03f) return bmp.asImageBitmap()
++        val maxDim = if (k < 0.2f) 1280 else 720
++        val scale = (maxDim.toFloat() / max(bmp.width, bmp.height)).coerceAtMost(1f)
++        val scaled = if (scale < 1f) {
++            android.graphics.Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt().coerceAtLeast(16), (bmp.height * scale).toInt().coerceAtLeast(16), true)
++        } else {
++            bmp
++        }
++        val soft = scaled.copy(android.graphics.Bitmap.Config.ARGB_8888, true) ?: return null
++        boxBlur(soft, (1 + k * 14f).toInt())
++        soft.asImageBitmap()
+     } catch (_: Throwable) {
+@@ -399 +437,41 @@ private fun loadWallpaper(ctx: android.content.Context, blur: Float): androidx.c
+ }
++
++private fun boxBlur(bmp: android.graphics.Bitmap, radius: Int) {
++    val w = bmp.width
++    val h = bmp.height
++    val px = IntArray(w * h)
++    bmp.getPixels(px, 0, w, 0, 0, w, h)
++    val tmp = IntArray(w * h)
++    repeat(3) {
++        blurPass(px, tmp, w, h, radius, true)
++        blurPass(tmp, px, w, h, radius, false)
++    }
++    bmp.setPixels(px, 0, w, 0, 0, w, h)
++}
++
++private fun blurPass(src: IntArray, dst: IntArray, w: Int, h: Int, r: Int, horizontal: Boolean) {
++    val lines = if (horizontal) h else w
++    val len = if (horizontal) w else h
++    val step = if (horizontal) 1 else w
++    val div = 2 * r + 1
++    for (line in 0 until lines) {
++        val base = if (horizontal) line * w else line
++        var ra = 0
++        var ga = 0
++        var ba = 0
++        for (k in -r..r) {
++            val p = src[base + k.coerceIn(0, len - 1) * step]
++            ra += (p shr 16) and 255
++            ga += (p shr 8) and 255
++            ba += p and 255
++        }
++        for (i in 0 until len) {
++            dst[base + i * step] = (0xFF shl 24) or ((ra / div) shl 16) or ((ga / div) shl 8) or (ba / div)
++            val add = src[base + (i + r + 1).coerceAtMost(len - 1) * step]
++            val rem = src[base + (i - r).coerceAtLeast(0) * step]
++            ra += ((add shr 16) and 255) - ((rem shr 16) and 255)
++            ga += ((add shr 8) and 255) - ((rem shr 8) and 255)
++            ba += (add and 255) - (rem and 255)
++        }
++    }
++}
+diff --git a/app/src/main/java/com/hwush/player/ui/Settings.kt b/app/src/main/java/com/hwush/player/ui/Settings.kt
+index cde3fbf..8ca4f06 100644
+--- a/app/src/main/java/com/hwush/player/ui/Settings.kt
++++ b/app/src/main/java/com/hwush/player/ui/Settings.kt
+@@ -517,3 +517,3 @@ fun SettingsScreen(ui: UiController) {
+                         var sample = 1
+-                        while (opts.outWidth / sample > 2000 || opts.outHeight / sample > 2000) sample *= 2
++                        while (opts.outWidth / sample > 3072 || opts.outHeight / sample > 3072) sample *= 2
+                         val o2 = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+@@ -521,3 +521,3 @@ fun SettingsScreen(ui: UiController) {
+                         if (bmp != null) {
+-                            java.io.File(ctx.filesDir, "wallpaper.jpg").outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, it) }
++                            java.io.File(ctx.filesDir, "wallpaper.jpg").outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 96, it) }
+                             app.store.update { d -> d.copy(wallStamp = System.currentTimeMillis(), wallMode = if (d.wallMode == 0) 2 else d.wallMode, fluidOn = true) }
+@@ -538,3 +538,29 @@ fun SettingsScreen(ui: UiController) {
+                 OutlinedButton(onClick = { wallPick.launch(arrayOf("image/*")) }, modifier = Modifier.padding(horizontal = 16.dp)) { Text("Choose a picture") }
+-                SettingLabel("Picture blur", "Softens the picture so text stays easy to read.")
++                SettingLabel("Fit", "Fill covers the whole screen and crops the edges. Fit shows the entire picture. Stretch squeezes it to the screen shape.")
++                Choices(listOf("Fill" to 0, "Fit" to 1, "Stretch" to 2), sd.wallFit) { v -> app.store.update { d -> d.copy(wallFit = v) } }
++                SettingLabel("Zoom: ${"%.1f".format(sd.wallZoom)}x", "Zoom in on the part of the picture you like. The picture behind this screen changes as you move the sliders.")
++                androidx.compose.material3.Slider(
++                    value = sd.wallZoom,
++                    onValueChange = { v -> app.store.update { d -> d.copy(wallZoom = v) } },
++                    valueRange = 1f..3f,
++                    modifier = Modifier.padding(horizontal = 16.dp),
++                )
++                SettingLabel("Left and right")
++                androidx.compose.material3.Slider(
++                    value = sd.wallX,
++                    onValueChange = { v -> app.store.update { d -> d.copy(wallX = v) } },
++                    valueRange = 0f..1f,
++                    modifier = Modifier.padding(horizontal = 16.dp),
++                )
++                SettingLabel("Up and down")
++                androidx.compose.material3.Slider(
++                    value = sd.wallY,
++                    onValueChange = { v -> app.store.update { d -> d.copy(wallY = v) } },
++                    valueRange = 0f..1f,
++                    modifier = Modifier.padding(horizontal = 16.dp),
++                )
++                SettingSwitchlessRow("Reset size and position", "Back to Fill, no zoom, centred.") {
++                    app.store.update { d -> d.copy(wallFit = 0, wallZoom = 1f, wallX = 0.5f, wallY = 0.5f) }
++                }
++                SettingLabel("Picture blur", "Softens the picture so text stays easy to read. Leave it at zero for a sharp picture.")
+                 androidx.compose.material3.Slider(
